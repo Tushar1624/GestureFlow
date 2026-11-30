@@ -1,0 +1,9 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+build/
+dist/
+release/
+*.spec
+user_settings.json
