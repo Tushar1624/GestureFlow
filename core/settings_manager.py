@@ -18,7 +18,7 @@ DEFAULT_SETTINGS = {
         "scroll_up": "scroll up",
         "scroll_down": "scroll down",
         "backspace": "backspace",
-        "moti_wake": "MOTI",
+        "MAKDI_wake": "MAKDI",
     },
     "audio": {
         "model_size": "base",
@@ -74,8 +74,8 @@ class SettingsManager:
         cmds = merged.get("commands", {})
         if "jarvis_wake" in cmds:
             legacy = str(cmds.pop("jarvis_wake", "")).strip()
-            if legacy and legacy.lower() != "jarvis" and str(cmds.get("moti_wake", "")).lower() == "moti":
-                cmds["moti_wake"] = legacy
+            if legacy and legacy.lower() != "jarvis" and str(cmds.get("MAKDI_wake", "")).lower() == "MAKDI":
+                cmds["MAKDI_wake"] = legacy
             self._write(merged)
 
         return merged
@@ -100,10 +100,10 @@ class SettingsManager:
         self._write(self._data)
 
     def get_assistant_name(self) -> str:
-        """Returns the user's custom assistant name (defaults to 'MOTI')."""
-        raw = (self.get_command("moti_wake") or "MOTI").strip()
+        """Returns the user's custom assistant name (defaults to 'MAKDI')."""
+        raw = (self.get_command("MAKDI_wake") or "MAKDI").strip()
         if not raw:
-            return "MOTI"
-        if raw.lower() == "moti":
-            return "MOTI"
+            return "MAKDI"
+        if raw.lower() == "MAKDI":
+            return "MAKDI"
         return raw.title() if raw.islower() else raw

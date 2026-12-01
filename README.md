@@ -81,9 +81,9 @@ python main.py --tutorial
 
 # Gesture Flow v2.0.0
 
-**Touchless finger-pointer, offline multilingual voice control, and MOTI — your customizable AI voice assistant for Windows.**
+**Touchless finger-pointer, offline multilingual voice control, and MAKDI — your customizable AI voice assistant for Windows.**
 
-Gesture Flow lets you control your PC hands-free using your webcam and microphone. Point with your index finger, pinch to click, dictate text offline in English, Hindi, or Hinglish, and delegate multi-step web or Windows tasks to **MOTI** (powered by Gemini).
+Gesture Flow lets you control your PC hands-free using your webcam and microphone. Point with your index finger, pinch to click, dictate text offline in English, Hindi, or Hinglish, and delegate multi-step web or Windows tasks to **MAKDI** (powered by Gemini).
 
 ---
 
@@ -94,8 +94,8 @@ Gesture Flow lets you control your PC hands-free using your webcam and microphon
 * **Pinch & Voice Fallbacks:** Pinch index + thumb to click, or use offline voice commands (`left click`, `right click`, `double click`, `scroll up`, `scroll down`).
 * **Emergency Kill Switch:** Press **`Ctrl + Shift + Q`** at any time to immediately exit and release pointer control.
 
-### 2. MOTI — Customizable AI Voice Assistant
-* **Rename Anytime:** Defaults to **MOTI**, but you can rename your assistant to anything (e.g., *Nova*, *Friday*, *Bhai*) in the onboarding wizard or HUD Settings. The wake trigger, HUD badges, captions, and AI persona update automatically.
+### 2. MAKDI — Customizable AI Voice Assistant
+* **Rename Anytime:** Defaults to **MAKDI**, but you can rename your assistant to anything (e.g., *Nova*, *Friday*, *Bhai*) in the onboarding wizard or HUD Settings. The wake trigger, HUD badges, captions, and AI persona update automatically.
 * **Fast Tool Calling:** Uses `gemini-3.5-flash-lite` with minimal thinking latency for sub-second responses and multi-step task chaining.
 * **Web & YouTube Control:** Directly resolves and opens YouTube channels, runs Google searches, or opens URLs.
 * **Windows System Control:** Launch apps (Notepad, Chrome, VS Code, Calculator, Settings), adjust master volume (`0–100%`), create folders on Desktop/Documents, and check laptop battery status.
@@ -103,9 +103,9 @@ Gesture Flow lets you control your PC hands-free using your webcam and microphon
 
 ### 3. Live Dynamic HUD, Parallel Captions & Voice Barge-In
 * **Always-On-Top Floating Pill:** Displays your active mode alongside your saved custom trigger word (e.g., `SLEEPING · "wake on"`, `ACTIVE · "start writing"`, `WRITING · "stop writing"`).
-* **Live Mic Status:** Glows teal (`● LISTENING`) when ready, switches immediately to red (`● SPEAKING`) the instant you talk, and updates to purple while MOTI is thinking or speaking.
-* **Parallel Speech Captions:** Streams your spoken words live below the pill (`You: ...`) as you speak, locks to `Heard: "..."`, and displays auto-hiding assistant replies (`MOTI: ...`).
-* **Instant Barge-In:** Start speaking while MOTI is talking to cut off playback mid-sentence and issue a new command immediately.
+* **Live Mic Status:** Glows teal (`● LISTENING`) when ready, switches immediately to red (`● SPEAKING`) the instant you talk, and updates to purple while MAKDI is thinking or speaking.
+* **Parallel Speech Captions:** Streams your spoken words live below the pill (`You: ...`) as you speak, locks to `Heard: "..."`, and displays auto-hiding assistant replies (`MAKDI: ...`).
+* **Instant Barge-In:** Start speaking while MAKDI is talking to cut off playback mid-sentence and issue a new command immediately.
 
 ### 4. Multilingual Neural Voices & Offline Fallback
 * **Natural Indian Neural Voices (`edge-tts`):** Switch live between **Neural Male** (*Prabhat / Madhur*) and **Neural Female** (*Neerja / Swara*), with automatic Devanagari script detection.
@@ -113,7 +113,7 @@ Gesture Flow lets you control your PC hands-free using your webcam and microphon
 
 ### 5. Spoken Safety Confirmation Gate
 * Destructive actions (**closing apps**, **deleting files/folders**, and **Lock / Sleep / Restart / Shutdown**) are hard-gated in Python code.
-* Before executing, the HUD pill turns red (`CONFIRM? · "yes / no"`), MOTI asks *"Are you sure?"* aloud, and waits **12 seconds**.
+* Before executing, the HUD pill turns red (`CONFIRM? · "yes / no"`), MAKDI asks *"Are you sure?"* aloud, and waits **12 seconds**.
 * Say **`Yes` / `Haan`** to approve, **`No` / `Nahi`** to cancel, or stay silent to auto-cancel safely. Core Windows processes and Gesture Flow itself are always protected, and file deletion is strictly restricted to Desktop and Documents.
 
 ### 6. Privacy-First Local Storage

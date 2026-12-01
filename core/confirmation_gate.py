@@ -71,7 +71,7 @@ class ConfirmationGate:
             finally:
                 self._waiting.clear()
                 if self.on_status_change:
-                    name = (self.get_assistant_name() if self.get_assistant_name else "MOTI").upper()
+                    name = (self.get_assistant_name() if self.get_assistant_name else "MAKDI").upper()
                     self.on_status_change(f"{name[:12]} THINKING...", "#6B46C1")
 
     def resolve_from_transcript(self, text: str) -> bool:

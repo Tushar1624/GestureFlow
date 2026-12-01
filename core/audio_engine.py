@@ -64,7 +64,7 @@ class AudioEngine:
             self.on_mic_state(state)
 
     def _build_initial_prompt(self) -> str:
-        words = ["Moti", "MOTI", "wake on", "wake off", "start writing", "stop writing", "yes", "no", "haan", "nahi"]
+        words = ["MAKDI", "MAKDI", "wake on", "wake off", "start writing", "stop writing", "yes", "no", "haan", "nahi"]
         if self.settings is not None:
             cmds = self.settings.get("commands", {})
             if isinstance(cmds, dict):

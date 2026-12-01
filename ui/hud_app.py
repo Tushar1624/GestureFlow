@@ -381,7 +381,7 @@ class GestureFlowHUD:
         )
 
         fields = [
-            ("moti_wake", "Assistant Name / Trigger"),
+            ("MAKDI_wake", "Assistant Name / Trigger"),
             ("wake_word", "Wake Up / Start"),
             ("sleep_word", "Sleep / Pause"),
             ("start_writing", "Start Writing Mode"),

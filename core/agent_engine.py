@@ -21,12 +21,12 @@ class AgentEngine:
         api_key: Optional[str] = None,
         model: str = "gemini-3.5-flash-lite",
         language: str = "auto",
-        assistant_name: str = "MOTI",
+        assistant_name: str = "MAKDI",
         max_steps: int = 5,
     ):
         self.model = model
         self.language = (language or "auto").lower()
-        self.assistant_name = (assistant_name or "MOTI").strip() or "MOTI"
+        self.assistant_name = (assistant_name or "MAKDI").strip() or "MAKDI"
         self.max_steps = max_steps
         self._api_key = (api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
         self._client: Optional[genai.Client] = None

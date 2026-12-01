@@ -31,7 +31,7 @@ VOICE_MODE_REV = {v: k for k, v in VOICE_MODE_MAP.items()}
 
 
 class TutorialWizard:
-    """Interactive 6-step onboarding wizard with dynamic AI assistant naming (default: MOTI)."""
+    """Interactive 6-step onboarding wizard with dynamic AI assistant naming (default: MAKDI)."""
 
     TOTAL_STEPS = 6
 
@@ -148,11 +148,11 @@ class TutorialWizard:
         self.win.focus_force()
 
     def _name(self) -> str:
-        raw = self._assistant_name_var.get().strip() if self._assistant_name_var else "MOTI"
+        raw = self._assistant_name_var.get().strip() if self._assistant_name_var else "MAKDI"
         if not raw:
-            return "MOTI"
-        if raw.lower() == "moti":
-            return "MOTI"
+            return "MAKDI"
+        if raw.lower() == "MAKDI":
+            return "MAKDI"
         return raw.title() if raw.islower() else raw
 
     def _clear_body(self) -> None:
@@ -255,14 +255,14 @@ class TutorialWizard:
         rename_row.pack(fill="x", padx=20, pady=(0, 6))
         ctk.CTkLabel(
             rename_row,
-            text="Name your assistant (default: MOTI):",
+            text="Name your assistant (default: MAKDI):",
             font=("Segoe UI", 12, "bold"),
         ).pack(side="left", padx=12, pady=10)
         ctk.CTkEntry(
             rename_row,
             textvariable=self._assistant_name_var,
             width=180,
-            placeholder_text="MOTI",
+            placeholder_text="MAKDI",
         ).pack(side="right", padx=12, pady=10)
 
         self._add_card(
@@ -441,8 +441,8 @@ class TutorialWizard:
         )
 
     def _save_wizard_settings(self) -> None:
-        chosen_name = self._assistant_name_var.get().strip() or "MOTI"
-        self.settings.set_command("moti_wake", chosen_name)
+        chosen_name = self._assistant_name_var.get().strip() or "MAKDI"
+        self.settings.set_command("MAKDI_wake", chosen_name)
 
         cur_audio = self.settings.get("audio", {}) or {}
         self.settings.set(

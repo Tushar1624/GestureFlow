@@ -104,7 +104,7 @@ class VoiceRouter:
 
         # 1. Dynamic AI assistant trigger (supports single or multi-word names)
         if state != AppState.ACTIVE_DICTATION and self.agent_engine is not None:
-            wake_raw = _normalize(self.settings.get_command("moti_wake") or "moti")
+            wake_raw = _normalize(self.settings.get_command("MAKDI_wake") or "MAKDI")
             if wake_raw:
                 pattern = r"\b" + r"\s+".join(re.escape(w) for w in wake_raw.split()) + r"\b"
                 match = re.search(pattern, text, flags=re.IGNORECASE)
