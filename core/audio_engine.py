@@ -1,225 +1,258 @@
 import queue
 import threading
-from typing import Optional
+import time
+from collections import deque
+from typing import Callable, Optional
 
 import numpy as np
 import sounddevice as sd
 from faster_whisper import WhisperModel
 
-from core.voice_router import VoiceRouter
-
-# Known Whisper silence hallucinations to drop immediately
 HALLUCINATION_PHRASES = {
-    "thank you", "thanks for watching", "you", "bye", "subtitles by",
-    "subscribe", "mbc", "amara.org", "thank you for watching",
+    "thank you", "thanks for watching", "thank you for watching",
+    "you", "bye", "subtitles by", "amara.org", "subscribe",
 }
 
 
 class AudioEngine:
     def __init__(
         self,
-        voice_router: VoiceRouter,
+        voice_router,
         model_size: str = "base",
-        language_mode: str = "english",  # "english", "hindi", or "hinglish"
-        target_rate: int = 16000,
-        energy_threshold: float = 0.025,
-        silence_duration_sec: float = 0.7,
-        max_phrase_sec: float = 8.0,
-        device: Optional[int] = None,
+        language_mode: str = "english",
+        settings=None,
+        tts_engine=None,
+        on_mic_state: Optional[Callable[[str], None]] = None,
+        on_partial_transcript: Optional[Callable[[str], None]] = None,
+        on_final_transcript: Optional[Callable[[str], None]] = None,
+        sample_rate: int = 16000,
+        silence_sec: float = 0.75,
+        partial_interval_sec: float = 0.65,
+        max_utterance_sec: float = 12.0,
     ):
-        self.router = voice_router
+        self.voice_router = voice_router
         self.model_size = model_size
-        self.language_mode = language_mode.lower()
-        self.target_rate = target_rate
-        self.energy_threshold = energy_threshold
-        self.silence_duration_sec = silence_duration_sec
-        self.max_phrase_sec = max_phrase_sec
-        self.device = device
+        self.language_mode = (language_mode or "english").strip().lower()
+        self.settings = settings
+        self.tts_engine = tts_engine
+        self.on_mic_state = on_mic_state
+        self.on_partial_transcript = on_partial_transcript
+        self.on_final_transcript = on_final_transcript
 
-        dev_info = sd.query_devices(self.device, "input")
-        self._capture_rate = int(dev_info["default_samplerate"])
+        self.sample_rate = sample_rate
+        self.block_size = int(sample_rate * 0.05)  # 50 ms frames
+        self.silence_sec = silence_sec
+        self.partial_interval_sec = partial_interval_sec
+        self.max_utterance_sec = max_utterance_sec
 
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue()
-        self._running = threading.Event()
-        self._thread: Optional[threading.Thread] = None
-        self._stream: Optional[sd.InputStream] = None
+        self._stop_event = threading.Event()
+        self._speech_active = threading.Event()
+        self._model_lock = threading.Lock()
+        self._partial_busy = threading.Event()
+
         self._model: Optional[WhisperModel] = None
+        self._stream: Optional[sd.InputStream] = None
+        self._worker_thread: Optional[threading.Thread] = None
 
-    def set_language_mode(self, mode: str) -> None:
-        self.language_mode = mode.lower()
-        print(f"[AUDIO] Language mode set to: {self.language_mode.upper()}", flush=True)
+    def set_language_mode(self, language_mode: str) -> None:
+        self.language_mode = (language_mode or "english").strip().lower()
+        print(f"[AUDIO] Typing/dictation language updated to: {self.language_mode}", flush=True)
 
-    def ask_language_by_voice(self, tts) -> str:
-        """Speaks a prompt and listens for English, Hindi, or Hinglish."""
-        if self._model is None:
-            print(f"[AUDIO] Loading Faster-Whisper ({self.model_size}, int8)...")
-            self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+    def _emit_mic_state(self, state: str) -> None:
+        if self.on_mic_state:
+            self.on_mic_state(state)
 
-        for attempt in range(3):
-            if attempt == 0:
-                tts.speak("Which language would you like to write in? Say English, Hindi, or Hinglish.")
-            else:
-                tts.speak("Sorry, I didn't catch that. Please say English, Hindi, or Hinglish.")
+    def _build_initial_prompt(self) -> str:
+        words = ["Moti", "MOTI", "wake on", "wake off", "start writing", "stop writing", "yes", "no", "haan", "nahi"]
+        if self.settings is not None:
+            cmds = self.settings.get("commands", {})
+            if isinstance(cmds, dict):
+                words.extend(str(v).strip() for v in cmds.values() if str(v).strip())
+        unique = list(dict.fromkeys(words))
+        return ", ".join(unique) + "."
 
-            print("[AUDIO] Listening for language choice (3s)...", flush=True)
-            rec = sd.rec(
-                int(self._capture_rate * 3.0),
-                samplerate=self._capture_rate,
-                channels=1,
-                device=self.device,
-                dtype="float32",
-            )
-            sd.wait()
+    def _transcribe(self, audio: np.ndarray, is_partial: bool = False) -> str:
+        if self._model is None or len(audio) < int(self.sample_rate * 0.25):
+            return ""
 
-            audio_16k = self._resample_to_16k(rec.flatten())
-            segments, _ = self._model.transcribe(
-                audio_16k,
-                beam_size=2,
-                language="en",
-                initial_prompt="English, Hindi, Hinglish.",
-                vad_filter=True,
-                condition_on_previous_text=False,
-            )
-            heard = " ".join(seg.text.strip() for seg in segments).lower()
-            print(f"[AUDIO] Heard language reply: \"{heard}\"", flush=True)
+        lang_arg = None
+        if self.language_mode == "english":
+            lang_arg = "en"
+        elif self.language_mode == "hindi":
+            lang_arg = "hi"
 
-            if "hinglish" in heard or "english hindi" in heard:
-                self.set_language_mode("hinglish")
-                tts.speak("Hinglish selected.")
-                return "hinglish"
-            if "hindi" in heard or "indie" in heard:
-                self.set_language_mode("hindi")
-                tts.speak("Hindi selected.")
-                return "hindi"
-            if "english" in heard:
-                self.set_language_mode("english")
-                tts.speak("English selected.")
-                return "english"
-
-        self.set_language_mode("english")
-        tts.speak("Defaulting to English.")
-        return "english"
-
-    def start(self) -> None:
-        if self._model is None:
-            print(f"[AUDIO] Loading Faster-Whisper ({self.model_size}, int8)...")
-            self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
-
-        print(
-            f"[AUDIO] Ready! Mode={self.language_mode.upper()} | "
-            f"Rate={self._capture_rate} Hz | Threshold={self.energy_threshold}"
+        segments, _ = self._model.transcribe(
+            audio,
+            language=lang_arg,
+            beam_size=1 if is_partial else 2,
+            best_of=1,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            initial_prompt=self._build_initial_prompt(),
+            vad_filter=not is_partial,
         )
 
-        self._running.set()
+        parts = []
+        for seg in segments:
+            if getattr(seg, "no_speech_prob", 0.0) > 0.65:
+                continue
+            txt = (seg.text or "").strip()
+            if txt:
+                parts.append(txt)
+
+        text = " ".join(parts).strip()
+        cleaned = text.lower().strip(" .,!?;:")
+        if not text or cleaned in HALLUCINATION_PHRASES:
+            return ""
+        return text
+
+    def _run_partial_async(self, audio_snapshot: np.ndarray, utterance_id: int) -> None:
+        if self._partial_busy.is_set():
+            return
+        if not self._model_lock.acquire(blocking=False):
+            return
+
+        self._partial_busy.set()
+
+        def _job() -> None:
+            try:
+                if not self._speech_active.is_set() or utterance_id != self._current_utterance_id:
+                    return
+                text = self._transcribe(audio_snapshot, is_partial=True)
+                if text and self._speech_active.is_set() and utterance_id == self._current_utterance_id:
+                    if self.on_partial_transcript:
+                        self.on_partial_transcript(text)
+            except Exception:
+                pass
+            finally:
+                self._partial_busy.clear()
+                self._model_lock.release()
+
+        threading.Thread(target=_job, daemon=True).start()
+
+    def _audio_callback(self, indata, frames, time_info, status) -> None:
+        if not self._stop_event.is_set():
+            self._audio_queue.put(indata[:, 0].copy())
+
+    def _listen_loop(self) -> None:
+        self._emit_mic_state("loading")
+        print(f"[AUDIO] Loading Faster-Whisper ({self.model_size}, int8)...", flush=True)
+        self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+
         self._stream = sd.InputStream(
-            device=self.device,
-            samplerate=self._capture_rate,
+            samplerate=self.sample_rate,
             channels=1,
             dtype="float32",
-            blocksize=int(self._capture_rate * 0.1),
+            blocksize=self.block_size,
             callback=self._audio_callback,
         )
         self._stream.start()
 
-        self._thread = threading.Thread(target=self._process_loop, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._running.clear()
-        if self._stream:
-            self._stream.stop()
-            self._stream.close()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-
-    def _audio_callback(self, indata, frames, time_info, status) -> None:
-        if self._running.is_set():
-            self._audio_queue.put(indata.copy().flatten())
-
-    def _process_loop(self) -> None:
-        chunk_sec = 0.1
-        max_silence_chunks = int(self.silence_duration_sec / chunk_sec)
-        max_phrase_chunks = int(self.max_phrase_sec / chunk_sec)
-
-        buffer = []
-        speaking = False
-        silence_chunks = 0
-
-        while self._running.is_set():
+        # Quick 0.4s ambient noise calibration
+        cal_rms = []
+        t_cal = time.monotonic()
+        while time.monotonic() - t_cal < 0.4 and not self._stop_event.is_set():
             try:
-                chunk = self._audio_queue.get(timeout=0.2)
+                frame = self._audio_queue.get(timeout=0.1)
+                cal_rms.append(float(np.sqrt(np.mean(frame ** 2))))
             except queue.Empty:
                 continue
 
-            rms = float(np.sqrt(np.mean(chunk ** 2)))
-
-            if rms >= self.energy_threshold:
-                if not speaking:
-                    print(f"[AUDIO] Listening... (mic level: {rms:.4f})", flush=True)
-                    speaking = True
-                silence_chunks = 0
-                buffer.append(chunk)
-            elif speaking:
-                buffer.append(chunk)
-                silence_chunks += 1
-
-            if speaking and (silence_chunks >= max_silence_chunks or len(buffer) >= max_phrase_chunks):
-                audio_data = np.concatenate(buffer)
-                buffer.clear()
-                speaking = False
-                silence_chunks = 0
-                print("[AUDIO] Processing speech...", flush=True)
-                self._transcribe(audio_data)
-
-    def _resample_to_16k(self, audio_data: np.ndarray) -> np.ndarray:
-        if self._capture_rate == self.target_rate:
-            return audio_data
-        duration = len(audio_data) / self._capture_rate
-        target_len = int(duration * self.target_rate)
-        x_old = np.linspace(0, duration, len(audio_data), endpoint=False)
-        x_new = np.linspace(0, duration, target_len, endpoint=False)
-        return np.interp(x_new, x_old, audio_data).astype(np.float32)
-
-    def _get_whisper_params(self):
-        cmd_prompt = (
-            "Wake on, wake off, start writing, stop writing, "
-            "left click, right click, double click, scroll up, scroll down, backspace."
-        )
-        if self.language_mode == "hindi":
-            return "hi", cmd_prompt
-        if self.language_mode == "hinglish":
-            return "en", f"{cmd_prompt} Namaste, kya haal hai, theek hai, bhai, aaj ka kaam."
-        return "en", cmd_prompt
-
-    def _transcribe(self, audio_data: np.ndarray) -> None:
-        if self._model is None or len(audio_data) < int(self._capture_rate * 0.30):
-            print("[AUDIO] (Too short, ignored)\n", flush=True)
-            return
-
-        audio_16k = self._resample_to_16k(audio_data)
-        lang_code, prompt = self._get_whisper_params()
-
-        segments, _ = self._model.transcribe(
-            audio_16k,
-            beam_size=2,
-            language=lang_code,
-            initial_prompt=prompt,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 400},
-            condition_on_previous_text=False,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
+        noise_floor = float(np.median(cal_rms)) if cal_rms else 0.008
+        speech_threshold = max(0.015, min(0.06, noise_floor * 2.8))
+        barge_in_threshold = max(0.045, speech_threshold * 2.2)
+        print(
+            f"[AUDIO] Ready. Noise floor={noise_floor:.4f}, threshold={speech_threshold:.4f}",
+            flush=True,
         )
 
-        clean_parts = [
-            seg.text.strip()
-            for seg in segments
-            if seg.no_speech_prob < 0.6
-        ]
-        transcript = " ".join(clean_parts).strip()
+        self._emit_mic_state("listening")
 
-        if not transcript or transcript.lower().strip(".,!? ") in HALLUCINATION_PHRASES:
-            print("[AUDIO] (Noise/hallucination filtered)\n", flush=True)
+        pre_roll: deque[np.ndarray] = deque(maxlen=6)  # ~300 ms lead-in audio
+        speech_frames: list[np.ndarray] = []
+        speech_start_time = 0.0
+        last_voice_time = 0.0
+        last_partial_time = 0.0
+        self._current_utterance_id = 0
+
+        while not self._stop_event.is_set():
+            try:
+                frame = self._audio_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            rms = float(np.sqrt(np.mean(frame ** 2)))
+            now = time.monotonic()
+
+            # Barge-in: if Jarvis is talking and user speaks clearly, cut off TTS immediately
+            if self.tts_engine is not None and getattr(self.tts_engine, "is_speaking", False):
+                if rms >= barge_in_threshold:
+                    self.tts_engine.interrupt()
+                else:
+                    pre_roll.clear()
+                    continue
+
+            if not self._speech_active.is_set():
+                pre_roll.append(frame)
+                if rms >= speech_threshold:
+                    self._current_utterance_id += 1
+                    self._speech_active.set()
+                    speech_frames = list(pre_roll)
+                    speech_start_time = now
+                    last_voice_time = now
+                    last_partial_time = now
+                    # Stop showing LISTENING as soon as user begins speaking
+                    self._emit_mic_state("speaking")
+                    if self.on_partial_transcript:
+                        self.on_partial_transcript("...")
+            else:
+                speech_frames.append(frame)
+                if rms >= speech_threshold * 0.75:
+                    last_voice_time = now
+
+                # Stream partial text parallel to user's speech
+                if (now - last_partial_time) >= self.partial_interval_sec and (now - speech_start_time) >= 0.45:
+                    last_partial_time = now
+                    snapshot = np.concatenate(speech_frames)
+                    self._run_partial_async(snapshot, self._current_utterance_id)
+
+                silence_elapsed = now - last_voice_time
+                utterance_elapsed = now - speech_start_time
+
+                if silence_elapsed >= self.silence_sec or utterance_elapsed >= self.max_utterance_sec:
+                    self._speech_active.clear()
+                    audio_full = np.concatenate(speech_frames)
+                    speech_frames = []
+                    pre_roll.clear()
+
+                    self._emit_mic_state("processing")
+                    with self._model_lock:
+                        final_text = self._transcribe(audio_full, is_partial=False)
+
+                    if final_text:
+                        if self.on_final_transcript:
+                            self.on_final_transcript(final_text)
+                        self.voice_router.handle_transcript(final_text)
+
+                    if not (self.tts_engine is not None and getattr(self.tts_engine, "is_speaking", False)):
+                        self._emit_mic_state("listening")
+
+    def start(self) -> None:
+        if self._worker_thread is not None and self._worker_thread.is_alive():
             return
+        self._stop_event.clear()
+        self._worker_thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self._worker_thread.start()
 
-        self.router.handle_transcript(transcript)
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._speech_active.clear()
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        self._emit_mic_state("off")

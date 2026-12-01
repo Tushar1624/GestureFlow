@@ -1,12 +1,12 @@
+import copy
 import json
 import os
-import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
-
-DEFAULT_SETTINGS: Dict[str, Any] = {
+DEFAULT_SETTINGS = {
     "tutorial_completed": False,
+    "tutorial_version": 0,
     "commands": {
         "wake_word": "wake on",
         "sleep_word": "wake off",
@@ -18,71 +18,92 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "scroll_up": "scroll up",
         "scroll_down": "scroll down",
         "backspace": "backspace",
-    },
-    "gestures": {
-        "pinch_press_ratio": 0.25,
-        "pinch_release_ratio": 0.35,
-        "pre_pinch_ratio": 0.45,
-        "pinch_freeze_ms": 150,
-        "smoothing_alpha": 0.25,
-        "deadzone_px": 8,
-        "active_margin": 0.10,
+        "moti_wake": "MOTI",
     },
     "audio": {
         "model_size": "base",
         "language": "english",
     },
+    "agent": {
+        "api_key": "",
+        "model": "gemini-3.5-flash-lite",
+        "language": "auto",
+        "voice_mode": "neural_male",
+    },
+    "gestures": {},
 }
 
 
-def _get_settings_path() -> Path:
-    if getattr(sys, "frozen", False):
-        app_dir = Path(os.environ.get("APPDATA", Path.home())) / "GestureFlow"
-        app_dir.mkdir(parents=True, exist_ok=True)
-        return app_dir / "user_settings.json"
-    return Path("user_settings.json")
+def _deep_merge(base: dict, override: dict) -> dict:
+    merged = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
 
 
 class SettingsManager:
-    def __init__(self) -> None:
-        self.filepath = _get_settings_path()
-        self._data: Dict[str, Any] = {}
-        self._load()
+    """Stores per-user settings exclusively in %APPDATA%\\GestureFlow (never bundled)."""
 
-    def _load(self) -> None:
-        if self.filepath.exists():
-            try:
-                with open(self.filepath, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-            except (json.JSONDecodeError, OSError):
-                loaded = {}
-        else:
-            loaded = {}
+    def __init__(self):
+        appdata = os.environ.get("APPDATA")
+        base_dir = Path(appdata) / "GestureFlow" if appdata else Path.home() / ".gestureflow"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        self.config_path = base_dir / "user_settings.json"
+        self._data = self._load()
 
-        # Merge defaults so new keys are always present
-        self._data = json.loads(json.dumps(DEFAULT_SETTINGS))
-        for key, value in loaded.items():
-            if isinstance(value, dict) and isinstance(self._data.get(key), dict):
-                self._data[key].update(value)
-            else:
-                self._data[key] = value
+    def _load(self) -> dict:
+        if not self.config_path.exists():
+            data = copy.deepcopy(DEFAULT_SETTINGS)
+            self._write(data)
+            return data
 
-        self._save()
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if not isinstance(saved, dict):
+                saved = {}
+        except Exception:
+            saved = {}
 
-    def _save(self) -> None:
-        with open(self.filepath, "w", encoding="utf-8") as f:
-            json.dump(self._data, f, indent=4)
+        merged = _deep_merge(DEFAULT_SETTINGS, saved)
+
+        # Clean up legacy key while preserving any custom user name
+        cmds = merged.get("commands", {})
+        if "jarvis_wake" in cmds:
+            legacy = str(cmds.pop("jarvis_wake", "")).strip()
+            if legacy and legacy.lower() != "jarvis" and str(cmds.get("moti_wake", "")).lower() == "moti":
+                cmds["moti_wake"] = legacy
+            self._write(merged)
+
+        return merged
+
+    def _write(self, data: dict) -> None:
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._data.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
         self._data[key] = value
-        self._save()
+        self._write(self._data)
 
-    def get_command(self, cmd_key: str) -> str:
-        return self._data.get("commands", {}).get(cmd_key, "")
+    def get_command(self, key: str) -> str:
+        cmds = self._data.get("commands", {})
+        return str(cmds.get(key, DEFAULT_SETTINGS["commands"].get(key, "")))
 
-    def set_command(self, cmd_key: str, value: str) -> None:
-        self._data.setdefault("commands", {})[cmd_key] = value
-        self._save()
+    def set_command(self, key: str, value: str) -> None:
+        self._data.setdefault("commands", {})[key] = value.strip()
+        self._write(self._data)
+
+    def get_assistant_name(self) -> str:
+        """Returns the user's custom assistant name (defaults to 'MOTI')."""
+        raw = (self.get_command("moti_wake") or "MOTI").strip()
+        if not raw:
+            return "MOTI"
+        if raw.lower() == "moti":
+            return "MOTI"
+        return raw.title() if raw.islower() else raw

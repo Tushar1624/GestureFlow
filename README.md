@@ -78,3 +78,62 @@ python main.py --preview
 
 # Force-run the interactive tutorial wizard
 python main.py --tutorial
+
+# Gesture Flow v2.0.0
+
+**Touchless finger-pointer, offline multilingual voice control, and MOTI — your customizable AI voice assistant for Windows.**
+
+Gesture Flow lets you control your PC hands-free using your webcam and microphone. Point with your index finger, pinch to click, dictate text offline in English, Hindi, or Hinglish, and delegate multi-step web or Windows tasks to **MOTI** (powered by Gemini).
+
+---
+
+## Key Features
+
+### 1. Touchless Pointer & Pinch Clicks
+* **Smooth Tracking:** Index-finger cursor control powered by MediaPipe and a **One Euro Filter** to eliminate jitter while keeping fast movements responsive.
+* **Pinch & Voice Fallbacks:** Pinch index + thumb to click, or use offline voice commands (`left click`, `right click`, `double click`, `scroll up`, `scroll down`).
+* **Emergency Kill Switch:** Press **`Ctrl + Shift + Q`** at any time to immediately exit and release pointer control.
+
+### 2. MOTI — Customizable AI Voice Assistant
+* **Rename Anytime:** Defaults to **MOTI**, but you can rename your assistant to anything (e.g., *Nova*, *Friday*, *Bhai*) in the onboarding wizard or HUD Settings. The wake trigger, HUD badges, captions, and AI persona update automatically.
+* **Fast Tool Calling:** Uses `gemini-3.5-flash-lite` with minimal thinking latency for sub-second responses and multi-step task chaining.
+* **Web & YouTube Control:** Directly resolves and opens YouTube channels, runs Google searches, or opens URLs.
+* **Windows System Control:** Launch apps (Notepad, Chrome, VS Code, Calculator, Settings), adjust master volume (`0–100%`), create folders on Desktop/Documents, and check laptop battery status.
+* **Multilingual Q&A:** Understands and replies naturally in **English**, **Hindi (Devanagari)**, and **Hinglish**.
+
+### 3. Live Dynamic HUD, Parallel Captions & Voice Barge-In
+* **Always-On-Top Floating Pill:** Displays your active mode alongside your saved custom trigger word (e.g., `SLEEPING · "wake on"`, `ACTIVE · "start writing"`, `WRITING · "stop writing"`).
+* **Live Mic Status:** Glows teal (`● LISTENING`) when ready, switches immediately to red (`● SPEAKING`) the instant you talk, and updates to purple while MOTI is thinking or speaking.
+* **Parallel Speech Captions:** Streams your spoken words live below the pill (`You: ...`) as you speak, locks to `Heard: "..."`, and displays auto-hiding assistant replies (`MOTI: ...`).
+* **Instant Barge-In:** Start speaking while MOTI is talking to cut off playback mid-sentence and issue a new command immediately.
+
+### 4. Multilingual Neural Voices & Offline Fallback
+* **Natural Indian Neural Voices (`edge-tts`):** Switch live between **Neural Male** (*Prabhat / Madhur*) and **Neural Female** (*Neerja / Swara*), with automatic Devanagari script detection.
+* **Fast Offline Mode:** Switch to **Fast Offline (Instant)** for zero-latency local Windows SAPI5 speech—also used automatically if your internet drops.
+
+### 5. Spoken Safety Confirmation Gate
+* Destructive actions (**closing apps**, **deleting files/folders**, and **Lock / Sleep / Restart / Shutdown**) are hard-gated in Python code.
+* Before executing, the HUD pill turns red (`CONFIRM? · "yes / no"`), MOTI asks *"Are you sure?"* aloud, and waits **12 seconds**.
+* Say **`Yes` / `Haan`** to approve, **`No` / `Nahi`** to cancel, or stay silent to auto-cancel safely. Core Windows processes and Gesture Flow itself are always protected, and file deletion is strictly restricted to Desktop and Documents.
+
+### 6. Privacy-First Local Storage
+* All settings, custom wake words, and your personal Gemini API key are stored exclusively on your PC at `%APPDATA%\GestureFlow\user_settings.json`.
+* No API keys or personal configs are ever bundled into releases.
+
+---
+
+## Installation
+
+### Option A: Windows Installer (Recommended)
+1. Download **`GestureFlow_Setup.exe`** from the [Releases](../../releases) page.
+2. Run the installer (no administrator privileges required).
+3. Launch **Gesture Flow** — the interactive 6-step setup wizard will guide you through naming your assistant, choosing languages/voices, and pasting your own Gemini API key (free keys available at [Google AI Studio](https://aistudio.google.com/api-keys)).
+
+### Option B: Run from Source (Windows 10/11, Python 3.12)
+```powershell
+git clone [https://github.com/](https://github.com/)<your-username>/GestureFlow.git
+cd GestureFlow
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python main.py

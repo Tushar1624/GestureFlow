@@ -11,7 +11,8 @@ from core.action_bus import (
     KeyAction,
     TypeAction,
 )
-
+from pynput.keyboard import Key
+from core.action_bus import ActionBus, ClickAction, KeyPressAction, ScrollAction, TypeAction
 
 class OSController:
     def __init__(
@@ -105,3 +106,11 @@ class OSController:
                 # Ctrl + Backspace deletes the entire last word on Windows
                 with self._keyboard.pressed(keyboard.Key.ctrl):
                     self._keyboard.tap(keyboard.Key.backspace)
+        elif isinstance(action, KeyPressAction):
+            if action.key == "backspace":
+                self.keyboard.tap(Key.backspace)
+            elif action.key == "enter":
+                self.keyboard.tap(Key.enter)
+            elif action.key == "ctrl+backspace":
+                with self.keyboard.pressed(Key.ctrl):
+                    self.keyboard.tap(Key.backspace)

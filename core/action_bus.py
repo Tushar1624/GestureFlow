@@ -27,6 +27,9 @@ class ScrollAction:
     dx: int = 0
     dy: int = 0
 
+@dataclass
+class KeyPressAction:
+    key: str
 
 @dataclass(frozen=True)
 class TypeAction:

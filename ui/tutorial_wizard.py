@@ -1,257 +1,532 @@
-import cv2
+import webbrowser
+from typing import Callable, Optional
 import customtkinter as ctk
-from PIL import Image
 
-from core.action_bus import ActionBus
-from core.gesture_mapper import GestureMapper
-from core.os_controller import OSController
 from core.settings_manager import SettingsManager
-from core.state_manager import AppState, StateManager
-from core.vision_engine import VisionEngine
+
+AI_STUDIO_KEYS_URL = "https://aistudio.google.com/api-keys"
+TUTORIAL_VERSION = 3
+
+TYPING_LANG_MAP = {
+    "English": "english",
+    "Hindi": "hindi",
+    "Hinglish": "hinglish",
+}
+TYPING_LANG_REV = {v: k for k, v in TYPING_LANG_MAP.items()}
+
+ASSISTANT_LANG_MAP = {
+    "Auto (Match Me)": "auto",
+    "English": "english",
+    "Hindi": "hindi",
+    "Hinglish": "hinglish",
+}
+ASSISTANT_LANG_REV = {v: k for k, v in ASSISTANT_LANG_MAP.items()}
+
+VOICE_MODE_MAP = {
+    "Fast Offline (Instant)": "offline_fast",
+    "Neural Male (Prabhat/Madhur)": "neural_male",
+    "Neural Female (Neerja/Swara)": "neural_female",
+}
+VOICE_MODE_REV = {v: k for k, v in VOICE_MODE_MAP.items()}
 
 
 class TutorialWizard:
-    def __init__(self, settings: SettingsManager):
-        self.settings = settings
-        self.step = 0
+    """Interactive 6-step onboarding wizard with dynamic AI assistant naming (default: MOTI)."""
 
-        # Live practice subsystems (active only during Step 2)
-        self._vision: VisionEngine | None = None
-        self._controller: OSController | None = None
-        self._cam_running = False
-        self._cam_label = None
-        self._cmd_entries = {}
+    TOTAL_STEPS = 6
+
+    def __init__(
+        self,
+        settings: SettingsManager,
+        master=None,
+        on_settings_saved: Optional[Callable[[], None]] = None,
+        on_close: Optional[Callable[[], None]] = None,
+    ):
+        self.settings = settings
+        self._standalone = master is None
+        self._on_settings_saved = on_settings_saved
+        self._on_close = on_close
+        self._step = 0
+        self._closing = False
 
         ctk.set_appearance_mode("dark")
-        self.root = ctk.CTk()
-        self.root.title("Welcome to Gesture Flow - Setup Tutorial")
-        self.root.geometry("680x580")
-        self.root.resizable(False, False)
-        self.root.protocol("WM_DELETE_WINDOW", self._finish_tutorial)
+        if self._standalone:
+            self.win = ctk.CTk()
+        else:
+            self.win = ctk.CTkToplevel(master)
 
-        # Header
-        self.title_lbl = ctk.CTkLabel(self.root, text="", font=("Segoe UI", 20, "bold"))
-        self.title_lbl.pack(pady=(18, 4))
+        self.win.title("Gesture Flow v2.0 — Quick Guide & Setup")
+        self.win.geometry("620x580")
+        self.win.attributes("-topmost", True)
+        self.win.resizable(False, False)
+        self.win.protocol("WM_DELETE_WINDOW", self._skip_or_close)
 
-        self.step_lbl = ctk.CTkLabel(self.root, text="", font=("Segoe UI", 12), text_color="#A0AEC0")
-        self.step_lbl.pack(pady=(0, 10))
+        audio_cfg = self.settings.get("audio", {}) or {}
+        agent_cfg = self.settings.get("agent", {}) or {}
 
-        # Main content area
-        self.content = ctk.CTkFrame(self.root, fg_color="transparent")
-        self.content.pack(fill="both", expand=True, padx=28, pady=4)
+        self._typing_lang_var = ctk.StringVar(
+            master=self.win,
+            value=TYPING_LANG_REV.get(str(audio_cfg.get("language", "english")).lower(), "English"),
+        )
+        self._assistant_lang_var = ctk.StringVar(
+            master=self.win,
+            value=ASSISTANT_LANG_REV.get(str(agent_cfg.get("language", "auto")).lower(), "Auto (Match Me)"),
+        )
+        self._voice_mode_var = ctk.StringVar(
+            master=self.win,
+            value=VOICE_MODE_REV.get(
+                str(agent_cfg.get("voice_mode", "neural_male")).lower(),
+                "Neural Male (Prabhat/Madhur)",
+            ),
+        )
+        self._model_var = ctk.StringVar(
+            master=self.win,
+            value=str(agent_cfg.get("model", "gemini-3.5-flash-lite")),
+        )
+        self._api_key_var = ctk.StringVar(
+            master=self.win,
+            value=str(agent_cfg.get("api_key", "")),
+        )
+        self._assistant_name_var = ctk.StringVar(
+            master=self.win,
+            value=self.settings.get_assistant_name(),
+        )
 
-        # Footer navigation
-        footer = ctk.CTkFrame(self.root, fg_color="transparent")
-        footer.pack(fill="x", padx=28, pady=16)
+        self.header_frame = ctk.CTkFrame(self.win, fg_color="transparent")
+        self.header_frame.pack(fill="x", padx=24, pady=(18, 8))
 
-        self.back_btn = ctk.CTkButton(footer, text="Back", width=110, height=38, command=self._prev_step)
+        self.step_badge = ctk.CTkLabel(
+            self.header_frame,
+            text="",
+            corner_radius=12,
+            fg_color="#2B6CB0",
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 11, "bold"),
+        )
+        self.step_badge.pack(side="left")
+
+        self.progress = ctk.CTkProgressBar(self.header_frame, width=380, height=10)
+        self.progress.pack(side="right", pady=8)
+
+        self.body_frame = ctk.CTkFrame(self.win, corner_radius=12, fg_color="#1A202C")
+        self.body_frame.pack(fill="both", expand=True, padx=24, pady=8)
+
+        self.footer = ctk.CTkFrame(self.win, fg_color="transparent")
+        self.footer.pack(fill="x", padx=24, pady=(8, 18))
+
+        self.back_btn = ctk.CTkButton(
+            self.footer,
+            text="Back",
+            width=95,
+            fg_color="#4A5568",
+            hover_color="#2D3748",
+            command=self._prev_step,
+        )
         self.back_btn.pack(side="left")
 
-        self.next_btn = ctk.CTkButton(footer, text="Next", width=160, height=38, command=self._next_step)
+        self.skip_btn = ctk.CTkButton(
+            self.footer,
+            text="Skip Guide",
+            width=100,
+            fg_color="transparent",
+            border_width=1,
+            border_color="#4A5568",
+            command=self._skip_or_close,
+        )
+        self.skip_btn.pack(side="left", padx=(10, 0))
+
+        self.next_btn = ctk.CTkButton(
+            self.footer,
+            text="Next",
+            width=140,
+            command=self._next_step,
+        )
         self.next_btn.pack(side="right")
 
         self._render_step()
+        self.win.focus_force()
 
-    def _clear_content(self) -> None:
-        self._stop_live_practice()
-        for widget in self.content.winfo_children():
-            widget.destroy()
+    def _name(self) -> str:
+        raw = self._assistant_name_var.get().strip() if self._assistant_name_var else "MOTI"
+        if not raw:
+            return "MOTI"
+        if raw.lower() == "moti":
+            return "MOTI"
+        return raw.title() if raw.islower() else raw
+
+    def _clear_body(self) -> None:
+        for child in self.body_frame.winfo_children():
+            child.destroy()
+
+    def _add_title(self, title: str, subtitle: str) -> None:
+        ctk.CTkLabel(
+            self.body_frame,
+            text=title,
+            font=("Segoe UI", 20, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=20, pady=(16, 4))
+
+        ctk.CTkLabel(
+            self.body_frame,
+            text=subtitle,
+            font=("Segoe UI", 12),
+            text_color="#A0AEC0",
+            wraplength=520,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", padx=20, pady=(0, 10))
+
+    def _add_card(self, heading: str, body: str, accent: str = "#2D3748") -> None:
+        card = ctk.CTkFrame(self.body_frame, corner_radius=10, fg_color=accent)
+        card.pack(fill="x", padx=20, pady=5)
+
+        ctk.CTkLabel(
+            card,
+            text=heading,
+            font=("Segoe UI", 13, "bold"),
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=(9, 2))
+
+        ctk.CTkLabel(
+            card,
+            text=body,
+            font=("Segoe UI", 12),
+            text_color="#E2E8F0",
+            wraplength=500,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=(0, 9))
 
     def _render_step(self) -> None:
-        self._clear_content()
-        self.step_lbl.configure(text=f"Step {self.step + 1} of 4")
-        self.back_btn.configure(state="normal" if self.step > 0 else "disabled")
+        self._clear_body()
+        self.step_badge.configure(text=f"STEP {self._step + 1} OF {self.TOTAL_STEPS}")
+        self.progress.set((self._step + 1) / self.TOTAL_STEPS)
 
-        if self.step == 0:
-            self._build_step_welcome()
-            self.next_btn.configure(text="Start Practice")
-        elif self.step == 1:
-            self._build_step_live_practice()
-            self.next_btn.configure(text="Next")
-        elif self.step == 2:
-            self._build_step_commands()
-            self.next_btn.configure(text="Save & Next")
-        elif self.step == 3:
-            self._build_step_ready()
-            self.next_btn.configure(text="Launch Gesture Flow")
+        self.back_btn.configure(state="normal" if self._step > 0 else "disabled")
+        is_last = self._step == self.TOTAL_STEPS - 1
+        self.next_btn.configure(text="Finish & Launch" if is_last else "Next")
 
-    # --- Step 1: Hand Gestures Overview ---
-    def _build_step_welcome(self) -> None:
-        self.title_lbl.configure(text="Control Your Laptop Hands-Free")
-
-        cards = [
-            ("Move Pointer", "Raise your hand in front of the webcam. Your index knuckle smoothly guides the cursor."),
-            ("Left Click & Drag", "Pinch Thumb + Index once to click, twice for double-click, or hold to drag."),
-            ("Right Click", "Pinch Thumb + Middle finger together."),
-            ("Scroll Up / Down", "Raise Index + Middle fingers together and move your hand up or down."),
-            ("Emergency Stop", "Press Ctrl + Shift + Q at any time to immediately shut down Gesture Flow."),
+        renderers = [
+            self._step_1_core_controls,
+            self._step_2_ai_assistant,
+            self._step_3_dynamic_hud_and_parallel_speech,
+            self._step_4_safety_confirmations,
+            self._step_5_languages_voices_and_key,
+            self._step_6_try_first_commands,
         ]
+        renderers[self._step]()
 
-        for heading, desc in cards:
-            box = ctk.CTkFrame(self.content)
-            box.pack(fill="x", pady=5)
-            ctk.CTkLabel(box, text=heading, font=("Segoe UI", 13, "bold"), anchor="w").pack(
-                fill="x", padx=12, pady=(6, 0)
-            )
+    def _step_1_core_controls(self) -> None:
+        name = self._name()
+        wake = self.settings.get_command("wake_word") or "wake on"
+        sleep = self.settings.get_command("sleep_word") or "wake off"
+        start_w = self.settings.get_command("start_writing") or "start writing"
+        stop_w = self.settings.get_command("stop_writing") or "stop writing"
+
+        self._add_title(
+            "Welcome to Gesture Flow v2.0",
+            f"Control your Windows PC touchlessly with hand gestures, offline voice dictation, and {name} — your customizable AI voice assistant.",
+        )
+        self._add_card(
+            "Touchless Pointer & Pinch Clicks",
+            "Point with your index finger to move the cursor smoothly. Pinch index + thumb to click, or use voice fallbacks like 'left click', 'right click', 'scroll up', and 'scroll down'.",
+        )
+        self._add_card(
+            "3 Offline Voice Modes",
+            f'• SLEEPING — Say "{wake}" to activate pointer tracking.\n'
+            f'• ACTIVE — Say "{sleep}" to pause, or "{start_w}" to dictate text.\n'
+            f'• WRITING — Speak naturally to type; say "{stop_w}" to return.',
+        )
+        self._add_card(
+            "Emergency Kill Switch",
+            "Press Ctrl + Shift + Q at any moment to immediately close Gesture Flow and release pointer control.",
+            accent="#3B2327",
+        )
+
+    def _step_2_ai_assistant(self) -> None:
+        name = self._name()
+        self._add_title(
+            f"{name} — Smart Voice Assistant",
+            f'Say "{name}" followed by any task or question. Works in SLEEPING and ACTIVE modes (paused during WRITING mode so it never interrupts typing).',
+        )
+
+        rename_row = ctk.CTkFrame(self.body_frame, corner_radius=10, fg_color="#1E3A5F")
+        rename_row.pack(fill="x", padx=20, pady=(0, 6))
+        ctk.CTkLabel(
+            rename_row,
+            text="Name your assistant (default: MOTI):",
+            font=("Segoe UI", 12, "bold"),
+        ).pack(side="left", padx=12, pady=10)
+        ctk.CTkEntry(
+            rename_row,
+            textvariable=self._assistant_name_var,
+            width=180,
+            placeholder_text="MOTI",
+        ).pack(side="right", padx=12, pady=10)
+
+        self._add_card(
+            "Direct Web & YouTube Control",
+            f'• "{name}, open Not Your Type channel on YouTube" — opens the creator\'s channel directly.\n'
+            f'• "{name}, search Python tutorials on Google" or open any website URL.',
+        )
+        self._add_card(
+            "Windows System Control & Multi-Step Tasks",
+            "Chain multiple actions in one sentence: open apps (Notepad, Chrome, VS Code, Calculator, Settings), set speaker volume (0–100%), create folders on Desktop/Documents, or check laptop battery.",
+        )
+        self._add_card(
+            "Natural Q&A in English, Hindi & Hinglish",
+            f'Ask anything anytime — e.g., "{name}, what is recursion?" or "{name}, bhai battery check karo aur notepad kholo".',
+        )
+
+    def _step_3_dynamic_hud_and_parallel_speech(self) -> None:
+        name = self._name()
+        self._add_title(
+            "Live HUD, Parallel Captions & Barge-In",
+            "The floating status bar updates in real time so you always see what Gesture Flow is doing and hearing.",
+        )
+
+        pill_row = ctk.CTkFrame(self.body_frame, fg_color="#111827", corner_radius=10)
+        pill_row.pack(fill="x", padx=20, pady=(4, 8))
+
+        pills = [
+            ('SLEEPING · "wake on"', "#4A5568"),
+            ("● LISTENING", "#2C7A7B"),
+            ("● SPEAKING", "#C53030"),
+            (f"{name.upper()[:10]} THINKING...", "#6B46C1"),
+        ]
+        for text, color in pills:
             ctk.CTkLabel(
-                box, text=desc, font=("Segoe UI", 11), text_color="#CBD5E0", anchor="w", justify="left"
-            ).pack(fill="x", padx=12, pady=(0, 6))
+                pill_row,
+                text=text,
+                fg_color=color,
+                corner_radius=14,
+                padx=10,
+                pady=5,
+                font=("Segoe UI", 11, "bold"),
+            ).pack(side="left", padx=6, pady=10)
 
-    # --- Step 2: Interactive Live Pointer Practice ---
-    def _build_step_live_practice(self) -> None:
-        self.title_lbl.configure(text="Try It Live: Move & Pinch!")
+        self._add_card(
+            "Live Mic Indicator + Parallel Speech Captions",
+            "When ready, the mic badge glows teal (● LISTENING). The instant you start talking, LISTENING turns off and flips to red (● SPEAKING) while your words stream live below the pill ('You: ...') in parallel with your speech.",
+        )
+        self._add_card(
+            f"Voice Barge-In (Interrupt {name} Anytime)",
+            f"If {name} is speaking a long answer, simply start speaking clearly — {name} stops mid-sentence right away so you can give your next command without waiting.",
+        )
+
+    def _step_4_safety_confirmations(self) -> None:
+        name = self._name()
+        self._add_title(
+            "Spoken Safety Confirmations",
+            f"Sensitive actions are protected by a built-in safety gate so {name} never closes apps, deletes files, or powers off your PC by mistake.",
+        )
+
+        banner = ctk.CTkFrame(self.body_frame, fg_color="#742A2A", corner_radius=10)
+        banner.pack(fill="x", padx=20, pady=(2, 8))
         ctk.CTkLabel(
-            self.content,
-            text="Your finger pointer is ACTIVE now! Move your cursor to hit both targets below.",
-            font=("Segoe UI", 12),
-            text_color="#63B3ED",
-        ).pack(pady=(0, 8))
+            banner,
+            text='CONFIRM? · "yes / no"   —   Waits 12 seconds, auto-cancels on silence',
+            font=("Segoe UI", 12, "bold"),
+            text_color="#FED7D7",
+        ).pack(padx=12, pady=10)
 
-        # Live annotated webcam feed
-        self._cam_label = ctk.CTkLabel(self.content, text="Starting hand tracking...", width=420, height=250)
-        self._cam_label.pack(pady=4)
+        self._add_card(
+            "Protected Actions",
+            "• Closing running apps (Notepad, Chrome, VS Code, Spotify, etc.)\n"
+            "• Deleting files or folders (strictly restricted to Desktop & Documents)\n"
+            "• Power actions: Lock, Sleep, Restart, or Shutdown",
+        )
+        self._add_card(
+            "Approve or Cancel by Voice (English & Hinglish)",
+            f"When the pill turns red and {name} asks 'Are you sure?':\n"
+            "• Approve: Say 'Yes', 'Confirm', 'Haan', or 'Kar do'.\n"
+            "• Cancel: Say 'No', 'Cancel', 'Nahi', 'Mat karo' — or stay silent.\n"
+            "• Critical Windows system processes and Gesture Flow are always protected.",
+        )
 
-        # Interactive Practice Targets
-        targets_row = ctk.CTkFrame(self.content, fg_color="transparent")
-        targets_row.pack(fill="x", pady=(12, 4))
+    def _step_5_languages_voices_and_key(self) -> None:
+        name = self._name()
+        self._add_title(
+            f"Languages, {name} Voice & Private API Key",
+            f"Customize Typing Language, {name}'s language, voice style, wake name, and your own Gemini API key. Settings stay privately on your PC.",
+        )
 
-        left_btn = ctk.CTkButton(
-            targets_row,
-            text="1. Left Pinch Here\n(Thumb + Index)",
-            width=260,
-            height=64,
-            font=("Segoe UI", 13, "bold"),
+        form = ctk.CTkFrame(self.body_frame, fg_color="transparent")
+        form.pack(fill="both", expand=True, padx=20, pady=2)
+
+        def _row(label_text: str):
+            r = ctk.CTkFrame(form, fg_color="transparent")
+            r.pack(fill="x", pady=5)
+            ctk.CTkLabel(r, text=label_text, width=175, anchor="w", font=("Segoe UI", 12)).pack(
+                side="left", padx=(0, 8)
+            )
+            return r
+
+        r0 = _row("Assistant Name / Wake Word")
+        ctk.CTkEntry(r0, textvariable=self._assistant_name_var, width=250).pack(side="right")
+
+        r1 = _row("Typing Language")
+        ctk.CTkOptionMenu(
+            r1, values=list(TYPING_LANG_MAP.keys()), variable=self._typing_lang_var, width=250
+        ).pack(side="right")
+
+        r2 = _row(f"{name} Reply Language")
+        ctk.CTkOptionMenu(
+            r2, values=list(ASSISTANT_LANG_MAP.keys()), variable=self._assistant_lang_var, width=250
+        ).pack(side="right")
+
+        r3 = _row(f"{name} Voice Mode")
+        ctk.CTkOptionMenu(
+            r3, values=list(VOICE_MODE_MAP.keys()), variable=self._voice_mode_var, width=250
+        ).pack(side="right")
+
+        r4 = _row("Gemini Model")
+        ctk.CTkOptionMenu(
+            r4,
+            values=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            variable=self._model_var,
+            width=250,
+        ).pack(side="right")
+
+        r5 = _row("Your Gemini API Key")
+        ctk.CTkEntry(
+            r5,
+            textvariable=self._api_key_var,
+            show="*",
+            placeholder_text="Paste your own key (optional now)",
+            width=250,
+        ).pack(side="right")
+
+        hint_row = ctk.CTkFrame(form, fg_color="transparent")
+        hint_row.pack(fill="x", pady=(10, 0))
+        ctk.CTkLabel(
+            hint_row,
+            text="Neural voices auto-switch English/Hindi & fall back offline.",
+            font=("Segoe UI", 11),
+            text_color="#A0AEC0",
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            hint_row,
+            text="Get Free Key",
+            width=110,
+            height=28,
             fg_color="#2B6CB0",
-            command=lambda: left_btn.configure(text="Left Click Passed!", fg_color="#2F855A"),
+            command=lambda: webbrowser.open(AI_STUDIO_KEYS_URL),
+        ).pack(side="right")
+
+    def _step_6_try_first_commands(self) -> None:
+        name = self._name()
+        self._add_title(
+            "You're Ready! Try These Commands",
+            f"Click 'Finish & Launch' to save your preferences and start using {name}:",
         )
-        left_btn.pack(side="left", padx=10, expand=True)
-
-        right_btn = ctk.CTkButton(
-            targets_row,
-            text="2. Right Pinch Here\n(Thumb + Middle)",
-            width=260,
-            height=64,
-            font=("Segoe UI", 13, "bold"),
-            fg_color="#805AD5",
-            command=lambda: None,  # Ignore left clicks on the right-click target
+        self._add_card(
+            "1. Multi-Step Web & System Command",
+            f'Say: "{name}, open Not Your Type channel on YouTube and set volume to 40 percent."',
         )
-        right_btn.bind(
-            "<Button-3>",
-            lambda _e: right_btn.configure(text="Right Click Passed!", fg_color="#2F855A"),
+        self._add_card(
+            "2. Hinglish & General Q&A",
+            f'Say: "{name}, bhai battery check karo aur notepad kholo" — or ask "{name}, what is your name?".',
         )
-        right_btn.pack(side="right", padx=10, expand=True)
+        self._add_card(
+            "3. Safety Confirmation Test",
+            f'Say: "{name}, close Notepad" — watch the pill turn red, then say "No" (or "Nahi") to cancel safely, or "Yes" (or "Haan") to close it.',
+        )
+        self._add_card(
+            "Rename Anytime",
+            "Click the Commands button on the floating HUD pill to rename your assistant, change trigger words, switch languages/voices, or re-open this guide.",
+            accent="#1E3A5F",
+        )
 
-        # Boot temporary live Vision + OSController for hands-on practice
-        bus = ActionBus()
-        state_mgr = StateManager(AppState.ACTIVE_CONTROL)
-        mapper = GestureMapper(bus, self.settings.get("gestures", {}))
+    def _save_wizard_settings(self) -> None:
+        chosen_name = self._assistant_name_var.get().strip() or "MOTI"
+        self.settings.set_command("moti_wake", chosen_name)
 
-        self._controller = OSController(bus, on_emergency_stop=lambda: self.root.after(0, self._finish_tutorial))
-        self._vision = VisionEngine(mapper, state_mgr, show_preview=False)
-        self._controller.start()
-        self._vision.start()
+        cur_audio = self.settings.get("audio", {}) or {}
+        self.settings.set(
+            "audio",
+            {
+                "model_size": cur_audio.get("model_size", "base"),
+                "language": TYPING_LANG_MAP.get(self._typing_lang_var.get(), "english"),
+            },
+        )
 
-        self._cam_running = True
-        self._update_practice_frame()
+        self.settings.set(
+            "agent",
+            {
+                "api_key": self._api_key_var.get().strip(),
+                "model": self._model_var.get(),
+                "language": ASSISTANT_LANG_MAP.get(self._assistant_lang_var.get(), "auto"),
+                "voice_mode": VOICE_MODE_MAP.get(self._voice_mode_var.get(), "neural_male"),
+            },
+        )
 
-    def _update_practice_frame(self) -> None:
-        if not self._cam_running or self._vision is None:
+        self.settings.set("tutorial_completed", True)
+        self.settings.set("tutorial_version", TUTORIAL_VERSION)
+
+        if self._on_settings_saved is not None:
+            self._on_settings_saved()
+
+    def _close_cleanly(self) -> None:
+        if self._closing:
             return
+        self._closing = True
 
-        frame = self._vision.get_latest_frame()
-        if frame is not None:
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            img = Image.fromarray(rgb)
-            ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(420, 250))
-            if self._cam_label and self._cam_label.winfo_exists():
-                self._cam_label.configure(image=ctk_img, text="")
-                self._cam_label._img_ref = ctk_img
+        for btn in (self.back_btn, self.skip_btn, self.next_btn):
+            try:
+                btn.configure(state="disabled")
+            except Exception:
+                pass
 
-        self.root.after(30, self._update_practice_frame)
+        # Hide immediately so the transition feels instant
+        try:
+            self.win.withdraw()
+        except Exception:
+            pass
 
-    def _stop_live_practice(self) -> None:
-        self._cam_running = False
-        if self._vision is not None:
-            self._vision.stop()
-            self._vision = None
-        if self._controller is not None:
-            self._controller.stop()
-            self._controller = None
+        if self._on_close is not None:
+            self._on_close()
 
-    # --- Step 3: Customize Voice Triggers ---
-    def _build_step_commands(self) -> None:
-        self.title_lbl.configure(text="Customize Your Voice Triggers")
-        ctk.CTkLabel(
-            self.content,
-            text="Keep the defaults or set your own words (e.g., 'utho' for wake, 'dabao' for click).",
-            font=("Segoe UI", 12),
-            text_color="#CBD5E0",
-        ).pack(pady=(0, 12))
+        def _finalize_destroy() -> None:
+            # Release StringVars on the main thread inside mainloop so worker GC never touches Tcl
+            self._typing_lang_var = None
+            self._assistant_lang_var = None
+            self._voice_mode_var = None
+            self._model_var = None
+            self._api_key_var = None
+            self._assistant_name_var = None
+            try:
+                if self.win.winfo_exists():
+                    self.win.destroy()
+            except Exception:
+                pass
 
-        fields = [
-            ("wake_word", "Wake Up / Start Control"),
-            ("sleep_word", "Sleep / Pause Control"),
-            ("start_writing", "Start Writing Mode"),
-            ("stop_writing", "Stop Writing Mode"),
-            ("right_click", "Voice Right Click"),
-            ("double_click", "Voice Double Click"),
-        ]
-
-        self._cmd_entries = {}
-        for key, label in fields:
-            row = ctk.CTkFrame(self.content, fg_color="transparent")
-            row.pack(fill="x", pady=6)
-            ctk.CTkLabel(row, text=label, width=200, anchor="w", font=("Segoe UI", 12)).pack(side="left")
-            entry = ctk.CTkEntry(row, width=260)
-            entry.insert(0, self.settings.get_command(key))
-            entry.pack(side="right")
-            self._cmd_entries[key] = entry
-
-    # --- Step 4: Ready to Launch ---
-    def _build_step_ready(self) -> None:
-        self.title_lbl.configure(text="You're All Set!")
-
-        wake = self.settings.get_command("wake_word")
-        write = self.settings.get_command("start_writing")
-        sleep = self.settings.get_command("sleep_word")
-
-        summary = (
-            f"1. When Gesture Flow starts, it will ask you aloud to pick English, Hindi, or Hinglish.\n\n"
-            f"2. It starts in SLEEPING mode so your mouse won't move accidentally.\n\n"
-            f"3. Say \"{wake}\" to activate your finger pointer & voice mouse commands.\n\n"
-            f"4. Say \"{write}\" whenever you want to dictate text.\n\n"
-            f"5. Say \"{sleep}\" to pause, or click 'Commands' on the floating pill anytime."
-        )
-        ctk.CTkLabel(
-            self.content,
-            text=summary,
-            font=("Segoe UI", 13),
-            justify="left",
-            wraplength=560,
-        ).pack(pady=24)
+        if self._standalone:
+            _finalize_destroy()
+        else:
+            # Allow CustomTkinter's 100ms button click animation to finish before destroying
+            self.win.after(150, _finalize_destroy)
 
     def _prev_step(self) -> None:
-        if self.step > 0:
-            self.step -= 1
+        if self._step > 0:
+            self._step -= 1
             self._render_step()
 
     def _next_step(self) -> None:
-        if self.step == 2:
-            for key, entry in self._cmd_entries.items():
-                val = entry.get().strip()
-                if val:
-                    self.settings.set_command(key, val)
-
-        if self.step < 3:
-            self.step += 1
+        if self._step < self.TOTAL_STEPS - 1:
+            self._step += 1
             self._render_step()
         else:
-            self._finish_tutorial()
+            self._save_wizard_settings()
+            self._close_cleanly()
 
-    def _finish_tutorial(self) -> None:
-        self._stop_live_practice()
+    def _skip_or_close(self) -> None:
         self.settings.set("tutorial_completed", True)
-        self.root.destroy()
+        self.settings.set("tutorial_version", TUTORIAL_VERSION)
+        self._close_cleanly()
 
     def run(self) -> None:
-        self.root.mainloop()
+        if self._standalone:
+            self.win.mainloop()

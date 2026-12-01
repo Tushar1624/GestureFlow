@@ -7,3 +7,11 @@ dist/
 release/
 *.spec
 user_settings.json
+user_settings.json
+*.key
+.env
+.env.*
+dist/
+build/
+*.spec
+Output/
