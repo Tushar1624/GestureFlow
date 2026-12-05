@@ -1,10 +1,11 @@
 import queue
 from typing import Optional
 import customtkinter as ctk
-
+import threading
 from core.settings_manager import SettingsManager
 from core.state_manager import AppState, StateManager
 from ui.tutorial_wizard import TutorialWizard
+import time
 
 STATE_META = {
     AppState.STANDBY: ("#4A5568", "SLEEPING", "wake_word"),
@@ -149,6 +150,18 @@ class GestureFlowHUD:
     def request_close(self) -> None:
         self._ui_queue.put(("close", None))
 
+    def hide_for_capture(self, timeout: float = 0.5) -> None:
+        """Hides the HUD pill from a background thread and waits until hidden."""
+        done = threading.Event()
+        self._ui_queue.put(("hide_capture", done))
+        done.wait(timeout=timeout)
+        # Brief settle time for Windows DWM compositor to clear the window frame
+        time.sleep(0.05)
+
+    def restore_after_capture(self) -> None:
+        """Restores the HUD pill after screen capture completes."""
+        self._ui_queue.put(("restore_capture", None))
+
     # ------------------------------------------------------------------
     # Main-Thread Polling Loop
     # ------------------------------------------------------------------
@@ -174,6 +187,18 @@ class GestureFlowHUD:
                 text, duration_ms = payload
                 name = self.settings.get_assistant_name()
                 self._apply_caption(f"{name}: {text}", "#E9D8FD", duration_ms)
+            elif action == "hide_capture":
+                try:
+                    self.root.withdraw()
+                    self.root.update_idletasks()
+                finally:
+                    payload.set()
+            elif action == "restore_capture":
+                try:
+                    self.root.deiconify()
+                    self.root.attributes("-topmost", True)
+                except Exception:
+                    pass
             elif action == "close":
                 self._handle_close()
                 return
@@ -297,7 +322,7 @@ class GestureFlowHUD:
 
         win = ctk.CTkToplevel(self.root)
         win.title("Gesture Flow Settings")
-        win.geometry("460x640")
+        win.geometry("460x660")
         win.attributes("-topmost", True)
         self._settings_win = win
 
@@ -317,7 +342,7 @@ class GestureFlowHUD:
             text_color="#A0AEC0",
         ).pack(pady=(0, 10))
 
-        scroll = ctk.CTkScrollableFrame(win, width=410, height=460)
+        scroll = ctk.CTkScrollableFrame(win, width=410, height=480)
         scroll.pack(padx=16, pady=6, fill="both", expand=True)
 
         # --- Languages & Voice ---
@@ -429,6 +454,58 @@ class GestureFlowHUD:
             width=215,
         ).pack(side="right", padx=4)
 
+        # --- Autofill Profile & Bio (Form Filler) ---
+        ctk.CTkLabel(
+            scroll,
+            text="Autofill Profile & Bio (Private)",
+            font=("Segoe UI", 14, "bold"),
+        ).pack(pady=(16, 6), anchor="w", padx=4)
+
+        autofill_cfg = self.settings.get_autofill_profile()
+        autofill_fields = [
+            ("full_name", "Full Name", "e.g., Tushar Parashar"),
+            ("email", "Email Address", "e.g., you@example.com"),
+            ("phone", "Phone Number", "Optional"),
+            ("roll_no", "Roll / ID Number", "Optional"),
+            ("college", "College / Organization", "Optional"),
+            ("department", "Department / Branch", "Optional"),
+        ]
+
+        autofill_entries = {}
+        for key, label, placeholder in autofill_fields:
+            row = ctk.CTkFrame(scroll, fg_color="transparent")
+            row.pack(fill="x", pady=4)
+            ctk.CTkLabel(row, text=label, width=155, anchor="w").pack(side="left", padx=4)
+            entry = ctk.CTkEntry(row, width=215, placeholder_text=placeholder)
+            val = str(autofill_cfg.get(key, ""))
+            if val:
+                entry.insert(0, val)
+            entry.pack(side="right", padx=4)
+            autofill_entries[key] = entry
+
+        ctk.CTkLabel(
+            scroll,
+            text="Personal Bio / Context (used for written answers)",
+            anchor="w",
+            font=("Segoe UI", 12),
+        ).pack(fill="x", padx=4, pady=(8, 2))
+
+        bio_box = ctk.CTkTextbox(scroll, width=380, height=85, wrap="word")
+        bio_text = str(autofill_cfg.get("bio_context", ""))
+        if bio_text:
+            bio_box.insert("0.0", bio_text)
+        bio_box.pack(fill="x", padx=4, pady=(0, 8))
+
+        manual_submit_var = ctk.BooleanVar(
+            master=win,
+            value=bool(autofill_cfg.get("manual_submit_only", False)),
+        )
+        ctk.CTkSwitch(
+            scroll,
+            text="Manual Submit Only (never ask to click Submit)",
+            variable=manual_submit_var,
+        ).pack(anchor="w", padx=4, pady=(2, 10))
+
         status_lbl = ctk.CTkLabel(win, text="", text_color="#48BB78")
         status_lbl.pack(pady=4)
 
@@ -458,6 +535,20 @@ class GestureFlowHUD:
                 },
             )
 
+            self.settings.set(
+                "autofill",
+                {
+                    "full_name": autofill_entries["full_name"].get().strip(),
+                    "email": autofill_entries["email"].get().strip(),
+                    "phone": autofill_entries["phone"].get().strip(),
+                    "roll_no": autofill_entries["roll_no"].get().strip(),
+                    "college": autofill_entries["college"].get().strip(),
+                    "department": autofill_entries["department"].get().strip(),
+                    "bio_context": bio_box.get("0.0", "end").strip(),
+                    "manual_submit_only": bool(manual_submit_var.get()),
+                },
+            )
+
             self._sync_live_engines_from_settings()
 
             new_name = self.settings.get_assistant_name()
@@ -465,7 +556,7 @@ class GestureFlowHUD:
             assistant_lang_lbl.configure(text=f"{new_name} Language")
             assistant_voice_lbl.configure(text=f"{new_name} Voice")
             ai_section_lbl.configure(text=f"{new_name} AI (Gemini)")
-            status_lbl.configure(text=f"Saved! Languages, voice & {new_name} settings updated.")
+            status_lbl.configure(text=f"Saved! Languages, profile & {new_name} settings updated.")
 
         btn_row = ctk.CTkFrame(win, fg_color="transparent")
         btn_row.pack(pady=(4, 14))

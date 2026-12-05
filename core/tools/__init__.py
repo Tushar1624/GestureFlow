@@ -13,7 +13,7 @@ from core.tools.web_tools import (
     open_youtube,
     search_google,
 )
-
+from core.tools.screen_tools import configure_screen_tools, fill_screen_form
 ALL_TOOLS = [
     open_url,
     search_google,
@@ -24,5 +24,6 @@ ALL_TOOLS = [
     get_battery_status,
     close_app,
     delete_item,
+    fill_screen_form,
     power_action,
 ]

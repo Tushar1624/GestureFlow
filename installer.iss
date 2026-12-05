@@ -1,5 +1,5 @@
 #define MyAppName "Gesture Flow"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "3.0.0"
 #define MyAppPublisher "Tushar Parashar"
 #define MyAppExeName "GestureFlow.exe"
 

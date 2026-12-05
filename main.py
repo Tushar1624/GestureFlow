@@ -13,7 +13,7 @@ from core.gesture_mapper import GestureMapper
 from core.os_controller import OSController
 from core.settings_manager import SettingsManager
 from core.state_manager import AppState, StateManager
-from core.tools import set_confirmation_gate
+from core.tools import configure_screen_tools, set_confirmation_gate
 from core.tts_engine import TTSEngine
 from core.vision_engine import VisionEngine
 from core.voice_router import VoiceRouter
@@ -22,7 +22,7 @@ from ui.tutorial_wizard import TUTORIAL_VERSION
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Gesture Flow - Touchless Pointer & AI Voice Assistant")
+    parser = argparse.ArgumentParser(description="Gesture Flow - Touchless Pointer & MAKDI AI Voice Assistant")
     parser.add_argument("--preview", action="store_true", help="Show webcam debug overlay")
     parser.add_argument("--tutorial", action="store_true", help="Force-run the onboarding tutorial")
     args = parser.parse_args()
@@ -82,6 +82,18 @@ def main() -> None:
         )
         set_confirmation_gate(confirm_gate)
 
+        # Phase 8D: Wire screen-watching & Google Form filler
+        configure_screen_tools(
+            settings=settings,
+            agent_engine=agent_engine,
+            confirm_gate=confirm_gate,
+            tts_engine=tts,
+            hide_hud=hud.hide_for_capture,
+            restore_hud=hud.restore_after_capture,
+            on_status_change=hud.set_override_status,
+            on_reply=hud.show_assistant_reply,
+        )
+        
         mapper = GestureMapper(bus, settings.get("gestures", {}))
         vision_engine = VisionEngine(mapper, state_mgr, show_preview=args.preview)
         voice_router = VoiceRouter(

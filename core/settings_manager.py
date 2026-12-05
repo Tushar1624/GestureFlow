@@ -30,6 +30,16 @@ DEFAULT_SETTINGS = {
         "language": "auto",
         "voice_mode": "neural_male",
     },
+    "autofill": {
+        "full_name": "",
+        "email": "",
+        "phone": "",
+        "roll_no": "",
+        "college": "",
+        "department": "",
+        "bio_context": "",
+        "manual_submit_only": False,
+    },
     "gestures": {},
 }
 
@@ -70,7 +80,6 @@ class SettingsManager:
 
         merged = _deep_merge(DEFAULT_SETTINGS, saved)
 
-        # Clean up legacy key while preserving any custom user name
         cmds = merged.get("commands", {})
         if "jarvis_wake" in cmds:
             legacy = str(cmds.pop("jarvis_wake", "")).strip()
@@ -107,3 +116,10 @@ class SettingsManager:
         if raw.lower() == "MAKDI":
             return "MAKDI"
         return raw.title() if raw.islower() else raw
+
+    def get_autofill_profile(self) -> dict:
+        """Returns the private autofill profile merged with defaults."""
+        saved = self._data.get("autofill", {})
+        if not isinstance(saved, dict):
+            saved = {}
+        return _deep_merge(DEFAULT_SETTINGS["autofill"], saved)
