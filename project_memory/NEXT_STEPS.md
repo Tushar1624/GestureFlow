@@ -1,2 +1,2 @@
 # Next steps
-Apply audit files to local repository, review diff, commit and push Step 1, report hash. Then Step 2: establish full documentation and master roadmap. Step 3: baseline Windows tests and benchmarks.
+Merge Step 2 package into local repository after reviewing existing memory; do not overwrite newer entries. Review staged docs, commit `docs: establish project roadmap and development tracking`, push and report `git log -1 --oneline`. Then Step 3: inventory Windows environment, verify dependencies, run safe baseline tests and measure RAM/CPU/startup/recognition. Do not begin Step 4 until Step 3 is closed or explicitly authorized.

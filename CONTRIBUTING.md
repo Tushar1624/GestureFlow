@@ -1,0 +1,3 @@
+# Development workflow
+
+Read `docs/ROADMAP.md` and `project_memory/` before changes. Work on one major step at a time. Existing main branch workflow is retained; optional short-lived feature branches may be used with approval. Review diffs and stage only intended files. Never commit credentials, private data, caches or build output. Run safe relevant tests, update memory, then commit and push once per completed major step. Use Conventional Commits (feat, fix, perf, refactor, docs, test, build, ci, chore; roadmap also uses security and release). Record confirmed hashes. Do not run interactive hardware tests through blanket collection.
