@@ -1,6 +1,6 @@
 # Master roadmap
 
-11 phases / 45 major steps. Step 1 confirmed; Step 2 documentation prepared, local checkpoint pending. This is the approved Word roadmap at major-step granularity; detailed substeps remain in the master project chat. No scope or sequence changes.
+11 phases / 45 major steps. Steps 1–2 confirmed; Step 3 consolidation prepared, awaiting acceptance and checkpoint. This is the approved Word roadmap at major-step granularity; detailed substeps remain in the master project chat. No scope or sequence changes.
 
 ## Phase 0 — Project foundation
 
@@ -10,12 +10,12 @@ Status: Completed
 Commit: `docs: document existing architecture and technical debt`
 
 ### Step 2 — Documentation and tracking
-Status: Awaiting local checkpoint
+Status: Completed
 
 Commit: `docs: establish project roadmap and development tracking`
 
 ### Step 3 — Baseline benchmarking
-Status: Pending
+Status: Awaiting validation acceptance and local checkpoint
 
 Commit: `chore: establish development environment and performance baseline`
 
