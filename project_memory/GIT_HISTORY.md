@@ -11,5 +11,8 @@ ZIP snapshot metadata: 372db478e9cdfa0d0bfd7341246550aa621d3356. Local HEAD unve
 963e847 — docs: establish project roadmap and development tracking; HEAD main, origin/main. No independent remote query.
 
 
-## Checkpoint 003 — pending
-Proposed: `chore: establish development environment and performance baseline`. Latest confirmed user tracking output: 963e847. No new commit or push verified.
+## Checkpoint 003 — confirmed 2026-12-15
+- Step 3: completed (Phase 0 closed, 3/45).
+- Commit: `a1752e7` — `chore: establish development environment and performance baseline`.
+- Branch: `main` (HEAD matches `origin/main`).
+- Next planned commit (Step 4): `refactor(core): introduce event-driven application architecture`.

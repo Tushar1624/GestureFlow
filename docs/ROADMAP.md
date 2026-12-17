@@ -1,6 +1,6 @@
 # Master roadmap
 
-11 phases / 45 major steps. Steps 1–2 confirmed; Step 3 consolidation prepared, awaiting acceptance and checkpoint. This is the approved Word roadmap at major-step granularity; detailed substeps remain in the master project chat. No scope or sequence changes.
+11 phases / 45 major steps. Phase 0 (Steps 1–3) completed (`a1752e7`). Step 4 Round 3 independent code review **APPROVED** (`63/63` mocked tests pass, zero blocking code defects), Windows manual validation **APPROVED** (`40/40` manual checks + `3/3` prerequisites + `19/19` targeted confirmations + `W05e` live `PASS`; `A01`/`A02`/`A13` closed), Batch K1 PyInstaller workstation smoke validation **APPROVED** (`dist/step4-smoke/GestureFlow/GestureFlow.exe`, `exit=0`, `10/10` live `PK01–PK10` `PASS`), and Batch K2+K3 `12/12` resource runs (`P01–P04`, `720` samples; `P04` provisional under `B01`, `K08–K10` caveats logged) are complete (`STEP_04_COMBINED_BENCHMARK_REVIEW.md`); Batch K4 (`P05` startup latency & `P06` quantitative lifecycle telemetry via `benchmarks/step4_lifecycle_probe.py`) remains `AWAITING VALIDATION` before Step 4 checkpoint commit. This is the approved Word roadmap at major-step granularity; detailed substeps remain in the master project chat. No scope or sequence changes.
 
 ## Phase 0 — Project foundation
 
@@ -15,14 +15,14 @@ Status: Completed
 Commit: `docs: establish project roadmap and development tracking`
 
 ### Step 3 — Baseline benchmarking
-Status: Awaiting validation acceptance and local checkpoint
+Status: Completed (`a1752e7`; B01 deferred with user approval)
 
 Commit: `chore: establish development environment and performance baseline`
 
 ## Phase 1 — Resource optimization
 
 ### Step 4 — Event-driven core
-Status: Pending
+Status: In progress (Code review, manual, PyInstaller K1 & K2/K3 P01–P04 complete; Batch K4 P05–P06 pending)
 
 Commit: `refactor(core): introduce event-driven application architecture`
 
@@ -252,3 +252,9 @@ Commit: `release: prepare GestureFlow stable public release`
 Completion gates
 
 Each step requires reviewed implementation, actual tests, resolved critical issues, updated memory and a Git checkpoint. Hardware-blocked work is awaiting validation, not complete. Phase 1 must preserve functionality and measure resource improvements; Phase 2 must improve speech detection without unsafe activation; final release requires clean Windows installation and reproducible CI.
+
+
+<!-- step4-checkpoint-2026-12-17-k4 -->
+## 2026-12-17 — Step 4 checkpoint update
+
+Step 4 status update: implemented, previous manual and workstation smoke approved, final performance/lifecycle acceptance open. 3/45 formally complete. Step 5 preparation authorized; integration not yet verified. See docs/reports/STEP_04_CHECKPOINT_HANDOVER.md. No approved roadmap scope changes.

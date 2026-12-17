@@ -7,6 +7,8 @@ from typing import Optional
 import psutil
 from pycaw.pycaw import AudioUtilities
 
+from core.tools._guard import is_tools_cancelled
+
 # Common Windows app aliases -> launch command
 APP_ALIASES = {
     "notepad": "notepad.exe",
@@ -56,12 +58,20 @@ def set_confirmation_gate(gate) -> None:
     _confirmation_gate = gate
 
 
+def _cancelled_result() -> dict:
+    return {"status": "cancelled", "message": "Operation cancelled due to application shutdown."}
+
+
 def _require_confirmation(question: str) -> Optional[dict]:
-    """Returns None if approved, or a cancellation dict if declined/unconfigured."""
+    """Returns None if approved, or a cancellation dict if declined/unconfigured/cancelled."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     if _confirmation_gate is None:
         return {"status": "blocked", "message": "Safety confirmation gate is not configured."}
     if not _confirmation_gate.ask(question):
         return {"status": "cancelled", "message": "User did not confirm the action."}
+    if is_tools_cancelled():
+        return _cancelled_result()
     return None
 
 
@@ -70,9 +80,13 @@ def _require_confirmation(question: str) -> Optional[dict]:
 # ------------------------------------------------------------------
 def open_app(app_name: str) -> dict:
     """Opens a Windows application by name (e.g., notepad, chrome, calculator, vscode, settings)."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     key = app_name.strip().lower()
     target = APP_ALIASES.get(key, app_name.strip())
     try:
+        if is_tools_cancelled():
+            return _cancelled_result()
         if target.endswith(":"):
             os.startfile(target)
         else:
@@ -84,9 +98,13 @@ def open_app(app_name: str) -> dict:
 
 def set_volume(percent: int) -> dict:
     """Sets Windows master speaker volume to a percentage between 0 and 100."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     level = max(0, min(100, int(percent)))
     try:
         device = AudioUtilities.GetSpeakers()
+        if is_tools_cancelled():
+            return _cancelled_result()
         if hasattr(device, "volume_percent"):
             device.volume_percent = level
         else:
@@ -98,10 +116,14 @@ def set_volume(percent: int) -> dict:
 
 def create_folder(folder_name: str, location: str = "desktop") -> dict:
     """Creates a new folder on the user's Desktop or Documents directory."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     base = Path.home() / ("Documents" if location.lower() == "documents" else "Desktop")
     safe_name = "".join(c for c in folder_name if c not in r'<>:"/\|?*').strip()
     if not safe_name:
         return {"status": "error", "message": "Invalid folder name."}
+    if is_tools_cancelled():
+        return _cancelled_result()
     target = base / safe_name
     target.mkdir(parents=True, exist_ok=True)
     return {"status": "created", "path": str(target)}
@@ -109,6 +131,8 @@ def create_folder(folder_name: str, location: str = "desktop") -> dict:
 
 def get_battery_status() -> dict:
     """Returns the laptop's current battery percentage and charging status."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     bat = psutil.sensors_battery()
     if bat is None:
         return {"status": "unavailable", "message": "No battery detected."}
@@ -123,6 +147,8 @@ def get_battery_status() -> dict:
 # ------------------------------------------------------------------
 def close_app(app_name: str) -> dict:
     """Closes a running Windows application after spoken user confirmation."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     key = app_name.strip().lower()
     targets = PROCESS_ALIASES.get(key, (key if key.endswith(".exe") else f"{key}.exe",))
 
@@ -131,6 +157,8 @@ def close_app(app_name: str) -> dict:
 
     matching = []
     for proc in psutil.process_iter(["pid", "name"]):
+        if is_tools_cancelled():
+            return _cancelled_result()
         try:
             pname = (proc.info["name"] or "").lower()
             if pname in targets:
@@ -145,8 +173,13 @@ def close_app(app_name: str) -> dict:
     if denied:
         return denied
 
+    if is_tools_cancelled():
+        return _cancelled_result()
+
     closed_count = 0
     for proc in matching:
+        if is_tools_cancelled():
+            return _cancelled_result()
         try:
             proc.terminate()
             closed_count += 1
@@ -158,6 +191,8 @@ def close_app(app_name: str) -> dict:
 
 def delete_item(name: str, location: str = "desktop") -> dict:
     """Deletes a file or folder inside the user's Desktop or Documents after spoken confirmation."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     base = (Path.home() / ("Documents" if location.lower() == "documents" else "Desktop")).resolve()
     safe_name = name.strip().strip("\\/")
     if not safe_name or ".." in Path(safe_name).parts:
@@ -181,6 +216,9 @@ def delete_item(name: str, location: str = "desktop") -> dict:
     if denied:
         return denied
 
+    if is_tools_cancelled():
+        return _cancelled_result()
+
     try:
         if target.is_dir():
             shutil.rmtree(target)
@@ -193,6 +231,8 @@ def delete_item(name: str, location: str = "desktop") -> dict:
 
 def power_action(action: str) -> dict:
     """Performs a Windows power action ('lock', 'sleep', 'restart', or 'shutdown') after confirmation."""
+    if is_tools_cancelled():
+        return _cancelled_result()
     act = action.strip().lower()
     if act not in ("lock", "sleep", "restart", "shutdown"):
         return {"status": "error", "message": "Supported actions: lock, sleep, restart, shutdown."}
@@ -200,6 +240,9 @@ def power_action(action: str) -> dict:
     denied = _require_confirmation(f"Are you sure you want to {act} your computer? Say yes or no.")
     if denied:
         return denied
+
+    if is_tools_cancelled():
+        return _cancelled_result()
 
     try:
         if act == "lock":

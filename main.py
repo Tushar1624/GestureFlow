@@ -3,17 +3,22 @@ os.environ["GLOG_minloglevel"] = "3"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
 
 import argparse
-import threading
 
 from core.action_bus import ActionBus
 from core.agent_engine import AgentEngine
 from core.audio_engine import AudioEngine
 from core.confirmation_gate import ConfirmationGate
+from core.event_bus import EventBus
 from core.gesture_mapper import GestureMapper
 from core.os_controller import OSController
+from core.service_manager import ServiceManager
 from core.settings_manager import SettingsManager
 from core.state_manager import AppState, StateManager
-from core.tools import configure_screen_tools, set_confirmation_gate
+from core.tools import (
+    configure_screen_tools,
+    set_confirmation_gate,
+    set_tools_cancellation_checker,
+)
 from core.tts_engine import TTSEngine
 from core.vision_engine import VisionEngine
 from core.voice_router import VoiceRouter
@@ -28,36 +33,30 @@ def main() -> None:
     args = parser.parse_args()
 
     settings = SettingsManager()
-    state_mgr = StateManager(AppState.STANDBY)
-    bus = ActionBus()
+    event_bus = EventBus(maxsize=256)
+    state_mgr = StateManager(AppState.STANDBY, event_bus=event_bus)
+    bus = ActionBus(maxsize=200)
 
-    services = {
-        "tts": None,
-        "vision": None,
-        "audio": None,
-        "controller": None,
-        "confirm_gate": None,
-    }
+    service_mgr: ServiceManager
 
     def shutdown_all() -> None:
-        if services["confirm_gate"] is not None:
-            services["confirm_gate"].cancel()
-        if services["vision"] is not None:
-            services["vision"].stop()
-        if services["audio"] is not None:
-            services["audio"].stop()
-        if services["controller"] is not None:
-            services["controller"].stop()
-        if services["tts"] is not None:
-            services["tts"].stop()
+        service_mgr.shutdown(reason="window_close")
 
     hud = GestureFlowHUD(
         state_mgr,
         settings,
         on_quit=shutdown_all,
+        event_bus=event_bus,
     )
 
-    def start_engines() -> None:
+    service_mgr = ServiceManager(
+        event_bus=event_bus,
+        action_bus=bus,
+        on_emergency_shutdown=hud.request_close,
+    )
+    set_tools_cancellation_checker(lambda: service_mgr.is_shutting_down)
+
+    def start_engines(mode: str = "normal") -> None:
         def on_tts_speaking_change(is_speaking: bool) -> None:
             hud.set_mic_state("assistant" if is_speaking else "listening")
 
@@ -65,6 +64,7 @@ def main() -> None:
         tts = TTSEngine(
             voice_mode=agent_cfg.get("voice_mode", "neural_male"),
             on_speaking_change=on_tts_speaking_change,
+            start_on_init=False,
         )
         agent_engine = AgentEngine(
             api_key=agent_cfg.get("api_key", ""),
@@ -92,10 +92,20 @@ def main() -> None:
             restore_hud=hud.restore_after_capture,
             on_status_change=hud.set_override_status,
             on_reply=hud.show_assistant_reply,
+            is_cancelled=lambda: service_mgr.is_shutting_down,
         )
-        
-        mapper = GestureMapper(bus, settings.get("gestures", {}))
-        vision_engine = VisionEngine(mapper, state_mgr, show_preview=args.preview)
+
+        mapper = GestureMapper(
+            bus,
+            settings.get("gestures", {}),
+            screen_size=hud.get_screen_size(),
+        )
+        vision_engine = VisionEngine(
+            mapper,
+            state_mgr,
+            show_preview=args.preview,
+            event_bus=event_bus,
+        )
         voice_router = VoiceRouter(
             bus,
             state_mgr,
@@ -115,30 +125,34 @@ def main() -> None:
             language_mode=audio_cfg.get("language", "english"),
             settings=settings,
             tts_engine=tts,
-            on_mic_state=hud.set_mic_state,
+            on_mic_state=None,
             on_partial_transcript=lambda txt: hud.show_user_speech(txt, is_final=False),
             on_final_transcript=lambda txt: hud.show_user_speech(txt, is_final=True),
+            event_bus=event_bus,
         )
 
         controller = OSController(
             bus,
-            on_emergency_stop=hud.request_close,
+            on_emergency_stop=lambda: service_mgr.request_emergency_stop_from_hotkey(source="hotkey"),
             click_cooldown_sec=0.4,
+            event_bus=event_bus,
+            emit_emergency_event=False,
         )
-
-        services["tts"] = tts
-        services["vision"] = vision_engine
-        services["audio"] = audio_engine
-        services["controller"] = controller
-        services["confirm_gate"] = confirm_gate
 
         hud.agent_engine = agent_engine
         hud.audio_engine = audio_engine
         hud.tts_engine = tts
 
-        controller.start()
-        vision_engine.start()
-        threading.Thread(target=audio_engine.start, daemon=True).start()
+        # Register in explicit startup order (shutdown runs in reverse).
+        service_mgr.register("confirm_gate", confirm_gate, start_fn=lambda: None, stop_fn=lambda _t: confirm_gate.cancel(), stop_timeout_sec=0.5)
+        service_mgr.register("agent", agent_engine, start_fn=lambda: None, stop_fn=lambda _t: agent_engine.cancel(), stop_timeout_sec=0.2)
+        service_mgr.register("tts", tts, stop_timeout_sec=2.0)
+        service_mgr.register("voice_router", voice_router, start_fn=lambda: None, stop_timeout_sec=0.5)
+        service_mgr.register("controller", controller, stop_timeout_sec=1.5)
+        service_mgr.register("vision", vision_engine, stop_timeout_sec=2.0)
+        service_mgr.register("audio", audio_engine, async_init=True, stop_timeout_sec=2.0)
+
+        service_mgr.start_all(mode=mode)
 
     needs_tutorial = (
         args.tutorial
@@ -147,9 +161,9 @@ def main() -> None:
     )
 
     if needs_tutorial:
-        hud.run_with_startup_tutorial(on_ready=start_engines)
+        hud.run_with_startup_tutorial(on_ready=lambda: start_engines(mode="tutorial"))
     else:
-        start_engines()
+        start_engines(mode="normal")
         hud.run()
 
 

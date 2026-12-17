@@ -1,9 +1,9 @@
 import ctypes
 import io
 import json
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
-from typing import Callable, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 # Import mss BEFORE pyautogui to avoid Windows DPI scaling mismatches
 import mss
@@ -13,6 +13,8 @@ import pyperclip
 from PIL import Image, ImageDraw
 from pydantic import BaseModel
 from google.genai import types
+
+from core.tools._guard import is_tools_cancelled, wait_or_cancel
 
 try:
     ctypes.windll.user32.SetProcessDPIAware()
@@ -31,6 +33,18 @@ DEBUG_SAVE_OVERLAY = False
 # ------------------------------------------------------------------
 class VisionAPIUnavailableError(RuntimeError):
     """Raised when the Gemini Vision API fails or times out after all retries."""
+
+
+class VisionWorkerBusyError(VisionAPIUnavailableError):
+    """Raised when the single permitted Vision HTTP worker slot is still occupied."""
+
+
+class OperationCancelledError(RuntimeError):
+    """Raised when screen automation is aborted due to application cancellation."""
+
+
+class ScreenCaptureError(RuntimeError):
+    """Raised when screen capture cannot safely proceed (e.g. HUD failed to hide)."""
 
 
 class FormAction(BaseModel):
@@ -61,10 +75,11 @@ _settings = None
 _agent_engine = None
 _confirm_gate = None
 _tts_engine = None
-_hide_hud: Optional[Callable[[], None]] = None
+_hide_hud: Optional[Callable[[], Any]] = None
 _restore_hud: Optional[Callable[[], None]] = None
 _on_status_change: Optional[Callable[[Optional[str], Optional[str]], None]] = None
 _on_reply: Optional[Callable[[str], None]] = None
+_is_cancelled: Optional[Callable[[], bool]] = None
 
 
 def configure_screen_tools(
@@ -72,14 +87,15 @@ def configure_screen_tools(
     agent_engine=None,
     confirm_gate=None,
     tts_engine=None,
-    hide_hud: Optional[Callable[[], None]] = None,
+    hide_hud: Optional[Callable[[], Any]] = None,
     restore_hud: Optional[Callable[[], None]] = None,
     on_status_change: Optional[Callable[[Optional[str], Optional[str]], None]] = None,
     on_reply: Optional[Callable[[str], None]] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> None:
     """Injects live app services into screen_tools."""
     global _settings, _agent_engine, _confirm_gate, _tts_engine
-    global _hide_hud, _restore_hud, _on_status_change, _on_reply
+    global _hide_hud, _restore_hud, _on_status_change, _on_reply, _is_cancelled
     _settings = settings
     _agent_engine = agent_engine
     _confirm_gate = confirm_gate
@@ -88,6 +104,23 @@ def configure_screen_tools(
     _restore_hud = restore_hud
     _on_status_change = on_status_change
     _on_reply = on_reply
+    _is_cancelled = is_cancelled
+
+
+def _check_cancelled() -> bool:
+    if is_tools_cancelled():
+        return True
+    if _is_cancelled is not None:
+        try:
+            return bool(_is_cancelled())
+        except Exception:
+            return True
+    return False
+
+
+def _sleep_cancel_aware(seconds: float) -> bool:
+    """Waits up to seconds; returns True if cancelled."""
+    return wait_or_cancel(seconds, extra_checker=_check_cancelled)
 
 
 # ------------------------------------------------------------------
@@ -95,12 +128,14 @@ def configure_screen_tools(
 # ------------------------------------------------------------------
 def _speak(text: str) -> None:
     """Shows a caption on the HUD and speaks it aloud via TTS."""
+    if _check_cancelled():
+        return
     if _on_reply is not None:
         try:
             _on_reply(text)
         except Exception:
             pass
-    if _tts_engine is not None:
+    if _tts_engine is not None and not _check_cancelled():
         try:
             _tts_engine.speak(text)
         except Exception:
@@ -126,10 +161,24 @@ def _simplify_error(err: Exception) -> str:
 # ------------------------------------------------------------------
 def capture_screen_clean() -> tuple[bytes, np.ndarray, int, int]:
     """Hides the HUD briefly, captures the primary monitor as PNG, and returns pyautogui's coordinate space."""
+    if _check_cancelled():
+        raise OperationCancelledError("Cancelled before screen capture.")
+
+    hud_hidden = False
     if _hide_hud is not None:
-        _hide_hud()
+        res = _hide_hud()
+        if res is False:
+            if _check_cancelled():
+                raise OperationCancelledError("Cancelled while hiding HUD.")
+            res = _hide_hud()
+            if res is False:
+                raise ScreenCaptureError("HUD failed to hide before screen capture.")
+        hud_hidden = True
 
     try:
+        if _check_cancelled():
+            raise OperationCancelledError("Cancelled before grabbing screen.")
+
         with mss.mss() as sct:
             monitor = sct.monitors[1]  # Primary display
             raw = sct.grab(monitor)
@@ -143,8 +192,11 @@ def capture_screen_clean() -> tuple[bytes, np.ndarray, int, int]:
             click_w, click_h = pyautogui.size()
             return buf.getvalue(), frame_arr, click_w, click_h
     finally:
-        if _restore_hud is not None:
-            _restore_hud()
+        if hud_hidden and _restore_hud is not None:
+            try:
+                _restore_hud()
+            except Exception:
+                pass
 
 
 def _point_to_pixel(point_yx: list[int], width: int, height: int) -> tuple[int, int]:
@@ -221,8 +273,20 @@ def _save_debug_overlay(frame_arr: np.ndarray, plan: FormPlan) -> None:
 
 
 # ------------------------------------------------------------------
-# Gemini Vision Form Analyzer (with 3-Attempt Retry & Timeout)
+# Gemini Vision Form Analyzer (Bounded Single-Flight Daemon Worker)
 # ------------------------------------------------------------------
+_MAX_OUTSTANDING_VISION_WORKERS = 1
+_vision_worker_lock = threading.Lock()
+_vision_worker_sem = threading.BoundedSemaphore(_MAX_OUTSTANDING_VISION_WORKERS)
+_outstanding_vision_workers = 0
+
+
+def get_outstanding_vision_workers() -> int:
+    """Returns current number of active/abandoned Vision HTTP worker threads."""
+    with _vision_worker_lock:
+        return _outstanding_vision_workers
+
+
 def _build_vision_prompt(autofill_profile: dict, extra_instructions: str = "") -> str:
     profile_clean = {
         k: v
@@ -273,7 +337,10 @@ def analyze_screen_form(
     max_retries: int = 3,
     timeout_sec: float = 20.0,
 ) -> FormPlan:
-    """Sends a PNG screenshot + private profile to Gemini Vision with 3-attempt retry and timeout control."""
+    """Sends a PNG screenshot + private profile to Gemini Vision with bounded worker & timeout control."""
+    if _check_cancelled():
+        raise OperationCancelledError("Cancelled before Gemini Vision analysis.")
+
     active_client = client or (getattr(_agent_engine, "_client", None) if _agent_engine else None)
     if active_client is None:
         raise VisionAPIUnavailableError(
@@ -286,6 +353,7 @@ def analyze_screen_form(
         else "gemini-3.5-flash-lite"
     )
     prompt = _build_vision_prompt(autofill_profile, extra_instructions=extra_instructions)
+    timeout_ms = max(1, int(float(timeout_sec) * 1000))
 
     def _call_api():
         return active_client.models.generate_content(
@@ -298,43 +366,117 @@ def analyze_screen_form(
                 temperature=0.1,
                 response_mime_type="application/json",
                 response_schema=FormPlan,
+                http_options=types.HttpOptions(timeout=timeout_ms),
             ),
         )
 
     last_error: Optional[Exception] = None
 
     for attempt in range(1, max_retries + 1):
+        if _check_cancelled():
+            raise OperationCancelledError("Cancelled before Gemini Vision attempt.")
+
+        if not _vision_worker_sem.acquire(blocking=False):
+            raise VisionWorkerBusyError(
+                "Vision AI worker is still busy waiting on an earlier timed-out request."
+            )
+
+        done_event = threading.Event()
+        holder: dict[str, Any] = {"response": None, "error": None}
+        release_lock = threading.Lock()
+        capacity_released = False
+        worker_counted = False
+
+        def _release_worker_slot() -> None:
+            nonlocal capacity_released
+            with release_lock:
+                if capacity_released:
+                    return
+                capacity_released = True
+                if worker_counted:
+                    with _vision_worker_lock:
+                        global _outstanding_vision_workers
+                        _outstanding_vision_workers = max(0, _outstanding_vision_workers - 1)
+                _vision_worker_sem.release()
+
+        def _worker() -> None:
+            try:
+                holder["response"] = _call_api()
+            except Exception as exc:
+                holder["error"] = exc
+            finally:
+                _release_worker_slot()
+                done_event.set()
+
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(_call_api)
-                response = future.result(timeout=timeout_sec)
+            worker_thread = threading.Thread(
+                target=_worker,
+                name="ScreenVisionHTTPWorker",
+                daemon=True,
+            )
+            with _vision_worker_lock:
+                global _outstanding_vision_workers
+                _outstanding_vision_workers += 1
+                worker_counted = True
+            worker_thread.start()
+        except Exception:
+            _release_worker_slot()
+            raise
 
-            if getattr(response, "parsed", None) is not None:
-                return response.parsed
-            if response.text:
-                return FormPlan.model_validate_json(response.text)
-            raise ValueError("Empty response returned by Gemini API.")
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
+        timed_out = False
+        while not done_event.is_set():
+            if _check_cancelled():
+                raise OperationCancelledError("Cancelled while waiting for Gemini Vision response.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            done_event.wait(timeout=min(0.05, remaining))
 
-        except FuturesTimeoutError as e:
-            last_error = e
+        if _check_cancelled():
+            raise OperationCancelledError("Cancelled after Gemini Vision wait.")
+
+        if timed_out:
+            last_error = TimeoutError(f"Vision API timed out after {timeout_sec}s")
             print(
-                f"[SCREEN TOOLS] API timed out after {timeout_sec}s (attempt {attempt}/{max_retries})",
+                f"[SCREEN TOOLS] API timed out after {timeout_sec}s (attempt {attempt}/{max_retries}); "
+                "caller unblocked (daemon HTTP worker remains accounted for until socket finishes).",
                 flush=True,
             )
-        except Exception as e:
-            last_error = e
+        elif holder["error"] is not None:
+            last_error = holder["error"]
             print(
-                f"[SCREEN TOOLS] API error on attempt {attempt}/{max_retries}: {e}",
+                f"[SCREEN TOOLS] API error on attempt {attempt}/{max_retries}: {last_error}",
                 flush=True,
             )
+        else:
+            response = holder["response"]
+            try:
+                if getattr(response, "parsed", None) is not None:
+                    return response.parsed
+                if response.text:
+                    return FormPlan.model_validate_json(response.text)
+                last_error = ValueError("Empty response returned by Gemini API.")
+            except Exception as e:
+                last_error = e
+                print(
+                    f"[SCREEN TOOLS] Response parse error on attempt {attempt}/{max_retries}: {e}",
+                    flush=True,
+                )
 
         if attempt < max_retries:
+            if _check_cancelled():
+                raise OperationCancelledError("Cancelled before retry wait.")
             if _on_status_change:
                 _on_status_change(f"API RETRY {attempt}/{max_retries}...", "#B7791F")
             if attempt == 1:
                 _speak("API is slow, retrying.")
-            time.sleep(1.5 * attempt)
+            if _sleep_cancel_aware(1.5 * attempt):
+                raise OperationCancelledError("Cancelled during retry backoff.")
 
+    if isinstance(last_error, VisionWorkerBusyError):
+        raise last_error
     raise VisionAPIUnavailableError(
         f"The AI service did not respond after {max_retries} attempts. "
         "Please check your internet connection or API key and try again."
@@ -346,6 +488,8 @@ def analyze_screen_form(
 # ------------------------------------------------------------------
 def _execute_action(act: FormAction, width: int, height: int) -> None:
     """Clicks the exact click_point and pastes text (via clipboard) or selects an option."""
+    if _check_cancelled():
+        raise OperationCancelledError("Cancelled before executing form action.")
     if act.already_answered or not _is_valid_point(act.click_point):
         return
 
@@ -357,14 +501,18 @@ def _execute_action(act: FormAction, width: int, height: int) -> None:
             return
 
         pyautogui.click(cx, cy)
-        time.sleep(0.18)  # Ensure input focus settles before pasting
+        if _sleep_cancel_aware(0.18):
+            raise OperationCancelledError("Cancelled before clipboard paste.")
         pyperclip.copy(text_value)
-        time.sleep(0.08)
+        if _sleep_cancel_aware(0.08):
+            raise OperationCancelledError("Cancelled before paste hotkey.")
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.15)
+        if _sleep_cancel_aware(0.15):
+            raise OperationCancelledError("Cancelled after form paste.")
     else:
         pyautogui.click(cx, cy)
-        time.sleep(0.15)
+        if _sleep_cancel_aware(0.15):
+            raise OperationCancelledError("Cancelled after form option click.")
 
 
 def _handle_submit_gate(
@@ -376,6 +524,14 @@ def _handle_submit_gate(
     manual_submit_only: bool,
 ) -> dict:
     """Gates clicking Submit behind manual_submit_only or spoken ConfirmationGate."""
+    if _check_cancelled():
+        return {
+            "status": "cancelled",
+            "fields_filled": total_filled,
+            "pages_completed": pages_completed,
+            "message": "Form submission cancelled due to shutdown.",
+        }
+
     if manual_submit_only or _confirm_gate is None:
         _speak("Filled the form. Please review and submit it yourself.")
         return {
@@ -388,7 +544,7 @@ def _handle_submit_gate(
     approved = _confirm_gate.ask(
         f"Filled the form with {total_filled} answers. Do you want to submit this form? Say yes or no."
     )
-    if not approved:
+    if _check_cancelled() or not approved:
         _speak("Okay, I did not submit the form.")
         return {
             "status": "submit_cancelled",
@@ -419,12 +575,15 @@ def fill_screen_form(
 ) -> dict:
     """Watches the open Google Form on screen, skips already-answered fields, drafts written answers,
     scrolls to the end of each page, clicks Next on multi-page forms, and asks before submitting."""
+    if _check_cancelled():
+        return {"status": "cancelled", "fields_filled": 0, "message": "Form filling cancelled."}
+
     if _settings is None:
         _speak("Error happened. Screen tools are not ready.")
         return {"status": "error", "message": "Screen tools are not configured yet."}
 
     if ask_before_fill and _confirm_gate is not None:
-        if not _confirm_gate.ask("Do you want me to fill this form? Say yes or no."):
+        if not _confirm_gate.ask("Do you want me to fill this form? Say yes or no.") or _check_cancelled():
             _speak("Okay, cancelled.")
             return {"status": "cancelled", "fields_filled": 0, "message": "Form filling cancelled."}
 
@@ -439,16 +598,22 @@ def fill_screen_form(
 
     try:
         for page_idx in range(1, max_pages + 1):
+            if _check_cancelled():
+                raise OperationCancelledError("Cancelled before starting page.")
             pages_completed = page_idx
             attempt_counts: dict[str, int] = {}
             prev_frame: Optional[np.ndarray] = None
             advanced_to_next_page = False
 
             for _ in range(max_scrolls_per_page):
+                if _check_cancelled():
+                    raise OperationCancelledError("Cancelled before watching form.")
                 if _on_status_change:
                     _on_status_change(f"WATCHING FORM (P{page_idx})...", "#2B6CB0")
 
                 img_bytes, frame_arr, width, height = capture_screen_clean()
+                if _check_cancelled():
+                    raise OperationCancelledError("Cancelled before Gemini form analysis.")
                 plan = analyze_screen_form(
                     img_bytes,
                     autofill_profile,
@@ -468,10 +633,14 @@ def fill_screen_form(
                 layout_shifted = False
 
                 if pending_actions:
+                    if _check_cancelled():
+                        raise OperationCancelledError("Cancelled before filling actions.")
                     if _on_status_change:
                         _on_status_change(f"FILLING FORM (P{page_idx})...", "#2F855A")
 
                     for act in pending_actions:
+                        if _check_cancelled():
+                            raise OperationCancelledError("Cancelled mid-form fill.")
                         key = _normalize_label(act.field_label)
                         _execute_action(act, width, height)
                         if key:
@@ -494,7 +663,8 @@ def fill_screen_form(
                     newly_filled > 0
                     and (_is_valid_box(plan.submit_button_box) or _is_valid_box(plan.next_button_box))
                 ):
-                    time.sleep(0.40)
+                    if _sleep_cancel_aware(0.40):
+                        raise OperationCancelledError("Cancelled during layout settle.")
                     continue
 
                 at_bottom = (
@@ -514,20 +684,28 @@ def fill_screen_form(
                             manual_submit_only,
                         )
                     if _is_valid_box(plan.next_button_box):
+                        if _check_cancelled():
+                            raise OperationCancelledError("Cancelled before clicking Next.")
                         _speak("Moving to the next page.")
+                        if _check_cancelled():
+                            raise OperationCancelledError("Cancelled before clicking Next.")
                         nx, ny = box_to_center(plan.next_button_box, width, height)
                         pyautogui.click(nx, ny)
-                        time.sleep(1.2)
+                        if _sleep_cancel_aware(1.2):
+                            raise OperationCancelledError("Cancelled after clicking Next.")
                         advanced_to_next_page = True
                         break
 
                 if at_bottom:
                     break
 
+                if _check_cancelled():
+                    raise OperationCancelledError("Cancelled before scrolling form.")
                 prev_frame = frame_arr
                 pyautogui.moveTo(width // 2, height // 2)
                 pyautogui.scroll(-550)
-                time.sleep(0.55)
+                if _sleep_cancel_aware(0.55):
+                    raise OperationCancelledError("Cancelled during form scroll.")
 
             if not advanced_to_next_page:
                 break
@@ -539,6 +717,19 @@ def fill_screen_form(
             "pages_completed": pages_completed,
             "fields": filled_summary[:15],
             "message": f"Filled {total_filled} fields across {pages_completed} page(s).",
+        }
+    except OperationCancelledError:
+        return {
+            "status": "cancelled",
+            "fields_filled": total_filled,
+            "message": "Form filling cancelled due to shutdown.",
+        }
+    except ScreenCaptureError as e:
+        print(f"[SCREEN TOOLS] {e}", flush=True)
+        return {
+            "status": "capture_failed",
+            "fields_filled": total_filled,
+            "message": str(e),
         }
     except pyautogui.FailSafeException:
         _speak("Form filling stopped.")
@@ -566,5 +757,5 @@ def fill_screen_form(
             "message": f"Error happened: {simple}.",
         }
     finally:
-        if _on_status_change:
+        if _on_status_change and not _check_cancelled():
             _on_status_change(None, None)

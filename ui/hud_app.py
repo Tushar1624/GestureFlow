@@ -1,11 +1,18 @@
-import queue
-from typing import Optional
-import customtkinter as ctk
+from collections import deque
+from dataclasses import dataclass, field
 import threading
+import time
+from typing import TYPE_CHECKING, Any, Callable, Optional
+
+import customtkinter as ctk
+
+from core.events import MicStateChangedEvent, StateChangedEvent
 from core.settings_manager import SettingsManager
 from core.state_manager import AppState, StateManager
 from ui.tutorial_wizard import TutorialWizard
-import time
+
+if TYPE_CHECKING:
+    from core.event_bus import EventBus
 
 STATE_META = {
     AppState.STANDBY: ("#4A5568", "SLEEPING", "wake_word"),
@@ -45,6 +52,178 @@ VOICE_MODE_MAP = {
 VOICE_MODE_REV = {v: k for k, v in VOICE_MODE_MAP.items()}
 
 
+class CaptureHideRequest:
+    """Tracks a thread-safe HUD hide-for-capture operation with cancellation on timeout/close."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.done = threading.Event()
+        self.cancelled = False
+        self.executing = False
+        self.succeeded = False
+
+    def cancel_if_pending(self) -> bool:
+        """Marks request cancelled if it has not yet succeeded; returns True if cancelled."""
+        with self._lock:
+            if self.succeeded:
+                return False
+            self.cancelled = True
+            self.done.set()
+            return True
+
+    def try_begin_execute(self) -> bool:
+        with self._lock:
+            if self.cancelled:
+                self.done.set()
+                return False
+            self.executing = True
+            return True
+
+    def complete(self, succeeded: bool) -> None:
+        with self._lock:
+            self.executing = False
+            self.succeeded = bool(succeeded and not self.cancelled)
+            self.done.set()
+
+
+@dataclass(frozen=True)
+class UIQueueMetrics:
+    enqueued: int
+    coalesced: int
+    evicted_replaceable: int
+    rejected: int
+    queue_depth: int
+
+
+class BoundedUIQueue:
+    """Bounded UI dispatch queue that coalesces replaceable updates and releases waiters on close."""
+
+    def __init__(
+        self,
+        maxsize: int = 64,
+        on_overload: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        if maxsize < 1:
+            raise ValueError("BoundedUIQueue maxsize must be >= 1")
+        self._maxsize = maxsize
+        self._on_overload = on_overload
+        self._lock = threading.Lock()
+        self._queue: deque[tuple[str, object, Optional[str]]] = deque()
+        self._closed = False
+        self._close_requested = False
+
+        self._enqueued = 0
+        self._coalesced = 0
+        self._evicted_replaceable = 0
+        self._rejected = 0
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    def metrics(self) -> UIQueueMetrics:
+        with self._lock:
+            return UIQueueMetrics(
+                enqueued=self._enqueued,
+                coalesced=self._coalesced,
+                evicted_replaceable=self._evicted_replaceable,
+                rejected=self._rejected,
+                queue_depth=len(self._queue),
+            )
+
+    @staticmethod
+    def _coalesce_key(action: str, payload: object) -> Optional[str]:
+        if action in ("refresh", "mic_state", "override"):
+            return action
+        if action == "user_speech" and isinstance(payload, tuple) and len(payload) >= 2:
+            if not bool(payload[1]):  # partial transcript only
+                return "user_speech_partial"
+        return None
+
+    def put(self, action: str, payload: object = None) -> bool:
+        overload_cb: Optional[Callable[[str], None]] = None
+        overload_reason: Optional[str] = None
+        accepted = False
+
+        with self._lock:
+            if self._closed or (self._close_requested and action != "close"):
+                self._rejected += 1
+                if action == "hide_capture" and isinstance(payload, CaptureHideRequest):
+                    payload.cancel_if_pending()
+                return False
+
+            if action == "close":
+                self._close_requested = True
+
+            key = self._coalesce_key(action, payload)
+            if key is not None:
+                for idx, (_, _, existing_key) in enumerate(self._queue):
+                    if existing_key == key:
+                        self._queue[idx] = (action, payload, key)
+                        self._coalesced += 1
+                        self._enqueued += 1
+                        return True
+
+            if len(self._queue) < self._maxsize:
+                self._queue.append((action, payload, key))
+                self._enqueued += 1
+                accepted = True
+            elif key is None:
+                # Critical UI message: evict oldest replaceable item if available.
+                evict_idx = next(
+                    (i for i, (_, _, k) in enumerate(self._queue) if k is not None),
+                    None,
+                )
+                if evict_idx is not None:
+                    del self._queue[evict_idx]
+                    self._evicted_replaceable += 1
+                    self._queue.append((action, payload, key))
+                    self._enqueued += 1
+                    accepted = True
+                else:
+                    self._rejected += 1
+                    overload_reason = "ui_queue_full_critical_rejected"
+                    overload_cb = self._on_overload
+                    if action == "hide_capture" and isinstance(payload, CaptureHideRequest):
+                        payload.cancel_if_pending()
+            else:
+                self._rejected += 1
+                overload_reason = "ui_queue_full_replaceable_dropped"
+                overload_cb = self._on_overload
+
+        if overload_reason is not None and overload_cb is not None:
+            try:
+                overload_cb(overload_reason)
+            except Exception:
+                pass
+
+        return accepted
+
+    def get_nowait(self) -> Optional[tuple[str, object]]:
+        with self._lock:
+            if not self._queue:
+                return None
+            action, payload, _ = self._queue.popleft()
+            return action, payload
+
+    def consume_close_requested(self) -> bool:
+        with self._lock:
+            return self._close_requested
+
+    def close(self) -> list[tuple[str, object]]:
+        """Marks queue closed and cancels all pending capture hide waiters."""
+        with self._lock:
+            self._closed = True
+            self._close_requested = True
+            drained = [(a, p) for a, p, _ in self._queue]
+            self._queue.clear()
+
+        for action, payload in drained:
+            if action == "hide_capture" and isinstance(payload, CaptureHideRequest):
+                payload.cancel_if_pending()
+        return drained
+
+
 class GestureFlowHUD:
     def __init__(
         self,
@@ -54,6 +233,9 @@ class GestureFlowHUD:
         audio_engine=None,
         tts_engine=None,
         on_quit=None,
+        *,
+        event_bus: Optional["EventBus"] = None,
+        ui_queue_maxsize: int = 64,
     ):
         self.state_manager = state_manager
         self.settings = settings_manager
@@ -61,13 +243,15 @@ class GestureFlowHUD:
         self.audio_engine = audio_engine
         self.tts_engine = tts_engine
         self.on_quit = on_quit
+        self._event_bus = event_bus
 
-        self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self._ui_queue = BoundedUIQueue(maxsize=ui_queue_maxsize)
         self._override: Optional[tuple[str, str]] = None
         self._last_badge_sig: Optional[tuple[str, str]] = None
         self._last_mic_sig: Optional[tuple[str, str]] = None
         self._caption_hide_job: Optional[str] = None
         self._closing = False
+        self._unsubscribes: list[Callable[[], bool]] = []
 
         ctk.set_appearance_mode("dark")
         self.root = ctk.CTk()
@@ -125,74 +309,101 @@ class GestureFlowHUD:
 
         self._settings_win = None
         self._tutorial_wizard = None
-        self.state_manager.subscribe(self._on_state_change)
+        if self._event_bus is not None:
+            self._unsubscribes.append(self._event_bus.subscribe(MicStateChangedEvent, self._on_mic_event))
+            self._unsubscribes.append(self._event_bus.subscribe(StateChangedEvent, self._on_state_event))
+        else:
+            self._unsubscribes.append(self.state_manager.subscribe(self._on_state_change))
+
         self._render_current_status(force=True)
         self.root.after(40, self._poll_ui_queue)
+
+    def get_screen_size(self) -> tuple[int, int]:
+        """Returns the primary screen dimensions from the existing HUD Tk root."""
+        return int(self.root.winfo_screenwidth()), int(self.root.winfo_screenheight())
 
     # ------------------------------------------------------------------
     # Thread-Safe Entry Points (Safe from ANY worker thread)
     # ------------------------------------------------------------------
     def _on_state_change(self, *args) -> None:
-        self._ui_queue.put(("refresh", None))
+        self._ui_queue.put("refresh", None)
+
+    def _on_state_event(self, _event: StateChangedEvent) -> None:
+        self._ui_queue.put("refresh", None)
+
+    def _on_mic_event(self, event: MicStateChangedEvent) -> None:
+        self._ui_queue.put("mic_state", event.state)
 
     def set_override_status(self, text: Optional[str], color: Optional[str] = None) -> None:
-        self._ui_queue.put(("override", (text, color)))
+        self._ui_queue.put("override", (text, color))
 
     def set_mic_state(self, state: str) -> None:
-        self._ui_queue.put(("mic_state", state))
+        self._ui_queue.put("mic_state", state)
 
     def show_user_speech(self, text: str, is_final: bool = False) -> None:
-        self._ui_queue.put(("user_speech", (text, is_final)))
+        self._ui_queue.put("user_speech", (text, is_final))
 
     def show_assistant_reply(self, text: str, duration_ms: int = 6500) -> None:
-        self._ui_queue.put(("assistant_reply", (text, duration_ms)))
+        self._ui_queue.put("assistant_reply", (text, duration_ms))
 
     def request_close(self) -> None:
-        self._ui_queue.put(("close", None))
+        self._ui_queue.put("close", None)
 
-    def hide_for_capture(self, timeout: float = 0.5) -> None:
-        """Hides the HUD pill from a background thread and waits until hidden."""
-        done = threading.Event()
-        self._ui_queue.put(("hide_capture", done))
-        done.wait(timeout=timeout)
+    def hide_for_capture(self, timeout: float = 0.5) -> bool:
+        """Hides the HUD pill from a background thread and returns True only if actually hidden."""
+        if self._closing:
+            return False
+
+        req = CaptureHideRequest()
+        if not self._ui_queue.put("hide_capture", req):
+            return False
+
+        finished = req.done.wait(timeout=max(0.0, timeout))
+        if not finished:
+            req.cancel_if_pending()
+            return False
+        if not req.succeeded:
+            return False
+
         # Brief settle time for Windows DWM compositor to clear the window frame
         time.sleep(0.05)
+        return True
 
     def restore_after_capture(self) -> None:
         """Restores the HUD pill after screen capture completes."""
-        self._ui_queue.put(("restore_capture", None))
+        if not self._closing:
+            self._ui_queue.put("restore_capture", None)
 
     # ------------------------------------------------------------------
-    # Main-Thread Polling Loop
+    # Main-Thread Queue Drain Loop
     # ------------------------------------------------------------------
     def _poll_ui_queue(self) -> None:
         if self._closing:
             return
 
+        processed = False
         while True:
-            try:
-                action, payload = self._ui_queue.get_nowait()
-            except queue.Empty:
+            item = self._ui_queue.get_nowait()
+            if item is None:
                 break
+            processed = True
+            action, payload = item
 
             if action == "override":
-                text, color = payload
+                text, color = payload  # type: ignore[misc]
                 self._override = (text, color or "#6B46C1") if text else None
             elif action == "mic_state":
                 self._apply_mic_state(str(payload))
             elif action == "user_speech":
-                text, is_final = payload
+                text, is_final = payload  # type: ignore[misc]
                 self._apply_user_speech(text, is_final)
             elif action == "assistant_reply":
-                text, duration_ms = payload
+                text, duration_ms = payload  # type: ignore[misc]
                 name = self.settings.get_assistant_name()
                 self._apply_caption(f"{name}: {text}", "#E9D8FD", duration_ms)
             elif action == "hide_capture":
-                try:
-                    self.root.withdraw()
-                    self.root.update_idletasks()
-                finally:
-                    payload.set()
+                if isinstance(payload, CaptureHideRequest):
+                    self._execute_hide_capture(payload)
             elif action == "restore_capture":
                 try:
                     self.root.deiconify()
@@ -203,8 +414,24 @@ class GestureFlowHUD:
                 self._handle_close()
                 return
 
-        self._render_current_status()
+        if self._ui_queue.consume_close_requested():
+            self._handle_close()
+            return
+
+        if processed:
+            self._render_current_status()
         self.root.after(40, self._poll_ui_queue)
+
+    def _execute_hide_capture(self, req: CaptureHideRequest) -> None:
+        if self._closing or not req.try_begin_execute():
+            req.complete(False)
+            return
+        try:
+            self.root.withdraw()
+            self.root.update_idletasks()
+            req.complete(True)
+        except Exception:
+            req.complete(False)
 
     def _apply_mic_state(self, state: str) -> None:
         key = state.lower()
@@ -578,9 +805,23 @@ class GestureFlowHUD:
         if self._closing:
             return
         self._closing = True
+        self._ui_queue.close()
+        for unsub in self._unsubscribes:
+            try:
+                unsub()
+            except Exception:
+                pass
+        self._unsubscribes.clear()
+
         if self.on_quit:
-            self.on_quit()
-        self.root.destroy()
+            try:
+                self.on_quit()
+            except Exception:
+                pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def run_with_startup_tutorial(self, on_ready) -> None:
         """Hides the HUD pill, runs the onboarding wizard on the single Tk root, then launches."""
@@ -588,6 +829,8 @@ class GestureFlowHUD:
 
         def _after_tutorial() -> None:
             self._tutorial_wizard = None
+            if self._closing:
+                return
             on_ready()
             self._render_current_status(force=True)
             self.root.deiconify()

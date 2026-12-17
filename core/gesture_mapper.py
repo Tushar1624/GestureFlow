@@ -1,7 +1,7 @@
 import math
 import time
 import tkinter as tk
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from core.action_bus import (
     ActionBus,
@@ -59,9 +59,15 @@ class OneEuroFilter:
 
 
 class GestureMapper:
-    def __init__(self, action_bus: ActionBus, gesture_cfg: Dict[str, Any]):
+    def __init__(
+        self,
+        action_bus: ActionBus,
+        gesture_cfg: Dict[str, Any],
+        *,
+        screen_size: Optional[Tuple[int, int]] = None,
+    ):
         self.bus = action_bus
-        self.screen_w, self.screen_h = _get_screen_size()
+        self.screen_w, self.screen_h = screen_size if screen_size is not None else _get_screen_size()
 
         # Configurable thresholds from user_settings.json
         self.press_ratio = float(gesture_cfg.get("pinch_press_ratio", 0.25))

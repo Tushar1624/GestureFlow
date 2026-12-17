@@ -51,41 +51,79 @@ class VoiceRouter:
         self.confirm_gate = confirm_gate
         self.on_status_change = on_status_change
         self.on_reply = on_reply
+
+        self._agent_lock = threading.Lock()
         self._agent_busy = threading.Event()
+        self._stopped = threading.Event()
+        self._active_worker: Optional[threading.Thread] = None
+
+    def stop(self, timeout: float = 0.5) -> bool:
+        """Prevents new routing/agent dispatches and discards late agent outputs."""
+        self._stopped.set()
+        if self.agent_engine is not None and hasattr(self.agent_engine, "cancel"):
+            try:
+                self.agent_engine.cancel()
+            except Exception:
+                pass
+        with self._agent_lock:
+            worker = self._active_worker
+        if worker is not None and worker.is_alive() and threading.current_thread() is not worker:
+            worker.join(timeout=max(0.0, timeout))
+            return not worker.is_alive()
+        return True
+
+    def _speak_async(self, text: str) -> None:
+        if self._stopped.is_set() or self.tts_engine is None:
+            return
+        try:
+            self.tts_engine.speak(text, block=False)
+        except TypeError:
+            self.tts_engine.speak(text)
 
     def _dispatch_assistant(self, task: str) -> None:
-        if not self.agent_engine:
-            return
-        if self._agent_busy.is_set():
-            if self.tts_engine:
-                threading.Thread(
-                    target=self.tts_engine.speak,
-                    args=("Still working on your previous request.",),
-                    daemon=True,
-                ).start()
+        if self._stopped.is_set() or not self.agent_engine:
             return
 
-        def _worker() -> None:
+        with self._agent_lock:
+            if self._stopped.is_set():
+                return
+            if self._agent_busy.is_set():
+                self._speak_async("Still working on your previous request.")
+                return
             self._agent_busy.set()
+
+        def _worker() -> None:
             name = self.settings.get_assistant_name()
-            if self.on_status_change:
+            if not self._stopped.is_set() and self.on_status_change:
                 self.on_status_change(f"{name.upper()[:12]} THINKING...", "#6B46C1")
             try:
+                if self._stopped.is_set():
+                    return
                 print(f"[{name.upper()}] Running: \"{task}\"", flush=True)
                 reply = self.agent_engine.run_command(task)
+                if self._stopped.is_set():
+                    return
                 print(f"[{name.upper()}] Reply: \"{reply}\"", flush=True)
                 if self.on_reply:
                     self.on_reply(reply)
-                if self.tts_engine:
+                if self.tts_engine and not self._stopped.is_set():
                     self.tts_engine.speak(reply)
             finally:
-                self._agent_busy.clear()
-                if self.on_status_change:
+                with self._agent_lock:
+                    self._agent_busy.clear()
+                    if self._active_worker is threading.current_thread():
+                        self._active_worker = None
+                if not self._stopped.is_set() and self.on_status_change:
                     self.on_status_change(None, None)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        t = threading.Thread(target=_worker, name="VoiceRouterAgentWorker", daemon=True)
+        with self._agent_lock:
+            self._active_worker = t
+        t.start()
 
     def handle_transcript(self, text: str) -> None:
+        if self._stopped.is_set():
+            return
         if self.tts_engine is not None and getattr(self.tts_engine, "is_speaking", False):
             return
 
@@ -112,12 +150,8 @@ class VoiceRouter:
                     task = text[match.end():].strip(" ,.!?:;")
                     if task:
                         self._dispatch_assistant(task)
-                    elif self.tts_engine:
-                        threading.Thread(
-                            target=self.tts_engine.speak,
-                            args=("Yes, how can I help?",),
-                            daemon=True,
-                        ).start()
+                    else:
+                        self._speak_async("Yes, how can I help?")
                     return
 
         # 2. STANDBY
